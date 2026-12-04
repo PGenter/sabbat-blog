@@ -1101,6 +1101,14 @@ to take effect, as the specificity is the same */
   }
 }
 
+/* Mobil (Portrait): keine Thumbnails, der frei werdende Platz geht über die
+   1fr-Zeile an die Kommentare. Navigiert wird per Wischen/Fortschrittsleiste. */
+@media (orientation: portrait) and (max-width: 1023px) {
+  .photo-gallery .thumbs-swiper {
+    display: none;
+  }
+}
+
 /* ==========================================================================
    Vollbild (wird per JS über .image-fullscreen geschaltet)
    ========================================================================== */

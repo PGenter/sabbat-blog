@@ -40,6 +40,7 @@ const photoLikes = new Map<string, PhotoLikeState>();
 
 type GalleryComment = {
   id: string;
+  photo_id: string;
   content: string;
   user_id: string | null;
   author_name?: string | null;
@@ -360,67 +361,186 @@ function getActivePhotoIdFromGallery() {
   // return activeItem?.dataset.photoId ?? currentGalleryPhotoId ?? null;
 }
 
-async function refreshCommentsForActivePhoto() {
+/* ==========================================================================
+   Kommentare laden
+   Beim Öffnen der Galerie werden die Kommentare (und deren Reaktionen) ALLER
+   Fotos des Eintrags in einer Abfrage geladen, parallel zu Fotos und Likes.
+   Beim Blättern wird nur noch aus diesem Zwischenspeicher gezeichnet:
+   synchron, ohne Netzwerk-Wartezeit und ohne dass eine langsamere Antwort
+   eines vorher angezeigten Fotos die aktuelle Liste überschreiben kann.
+   Nachgeladen wird nur noch nach eigenen Änderungen (neu, gelöscht).
+   ========================================================================== */
+
+const COMMENT_COLUMNS =
+  "id, photo_id, content, user_id, author_name, author_email, created_at";
+// Obergrenze für IDs in einem .in()-Filter (die Liste landet in der URL)
+const IN_FILTER_CHUNK_SIZE = 100;
+
+// Kommentare der Fotos der aktuell geöffneten Galerie (photo_id -> Kommentare,
+// neueste zuerst)
+const photoComments = new Map<string, GalleryComment[]>();
+// Vorladen der Kommentare der aktuell geöffneten Galerie
+let commentsPrefetch: Promise<void> | null = null;
+// Wird bei jedem Öffnen einer Galerie erhöht; Antworten mit älterer Nummer
+// gehören zu einer bereits verlassenen Galerie und werden verworfen.
+let galleryLoadId = 0;
+// Letzte Einzelanfrage je Foto (nur deren Antwort zählt)
+const commentRequestIds = new Map<string, number>();
+let commentRequestCounter = 0;
+
+function chunk<T>(items: T[], size: number) {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function fetchCommentsWithReactions(photoIds: string[]) {
+  const commentResults = await Promise.all(
+    chunk(photoIds, IN_FILTER_CHUNK_SIZE).map((ids) =>
+      supabase
+        .from("comments")
+        .select(COMMENT_COLUMNS)
+        .in("photo_id", ids)
+        .order("created_at", { ascending: false }),
+    ),
+  );
+
+  const failed = commentResults.find((result) => result.error);
+  if (failed) {
+    console.error("Error loading comments:", failed.error);
+    return null;
+  }
+
+  const comments = commentResults.flatMap(
+    (result) => (result.data ?? []) as GalleryComment[],
+  );
+  const reactions = await fetchReactionsForComments(
+    comments.map((comment) => String(comment.id)),
+  );
+  return { comments, reactions };
+}
+
+// Setzt die Galerie-Kommentare zurück; muss vor dem Laden einer neuen
+// Galerie aufgerufen werden. Liefert die Nummer des neuen Ladevorgangs.
+function resetGalleryComments() {
+  galleryLoadId += 1;
+  photoComments.clear();
+  commentReactions.clear();
+  commentRequestIds.clear();
+  commentsPrefetch = null;
+  currentGalleryPhotoId = null;
+
+  // Keine Kommentare der vorher geöffneten Galerie stehen lassen
+  if (activeCommentElements) {
+    activeCommentElements.commentsList.replaceChildren();
+    activeCommentElements.emptyState.hidden = true;
+  }
+  return galleryLoadId;
+}
+
+function prefetchCommentsForGallery(photoIds: string[], loadId: number) {
+  commentsPrefetch = (async () => {
+    if (photoIds.length === 0) return;
+    const result = await fetchCommentsWithReactions(photoIds);
+    if (!result || loadId !== galleryLoadId) return;
+
+    const byPhoto = new Map<string, GalleryComment[]>(
+      photoIds.map((id) => [id, []]),
+    );
+    result.comments.forEach((comment) => {
+      byPhoto.get(String(comment.photo_id))?.push(comment);
+    });
+
+    byPhoto.forEach((comments, photoId) => {
+      // Ein Foto, das inzwischen einzeln (neuer) geladen wurde, behalten
+      if (commentRequestIds.has(photoId)) return;
+      photoComments.set(photoId, comments);
+      applyReactions(comments, result.reactions);
+    });
+  })();
+  return commentsPrefetch;
+}
+
+// Lädt die Kommentare eines Fotos neu (z.B. nach Neu/Löschen). Liefert false,
+// wenn die Antwort fehlerhaft oder inzwischen veraltet ist.
+async function reloadCommentsForPhoto(photoId: string) {
+  const loadId = galleryLoadId;
+  const requestId = ++commentRequestCounter;
+  commentRequestIds.set(photoId, requestId);
+
+  const result = await fetchCommentsWithReactions([photoId]);
+  if (
+    !result ||
+    loadId !== galleryLoadId ||
+    commentRequestIds.get(photoId) !== requestId
+  ) {
+    return false;
+  }
+
+  photoComments.set(photoId, result.comments);
+  applyReactions(result.comments, result.reactions);
+  return true;
+}
+
+async function ensureCommentsLoaded(photoId: string) {
+  if (commentsPrefetch) await commentsPrefetch;
+  if (!photoComments.has(photoId)) await reloadCommentsForPhoto(photoId);
+}
+
+// Zeigt die Kommentare des aktiven Fotos. Liegen sie (wie nach dem Vorladen
+// üblich) schon vor, geschieht das sofort; sonst wird die Liste geleert und
+// nach dem Laden gezeichnet, sofern das Foto dann noch aktiv ist.
+function showCommentsForActivePhoto() {
   const photoId = getActivePhotoIdFromGallery();
   if (!photoId || !activeCommentElements) return;
 
   currentGalleryPhotoId = photoId;
-  await loadCommentsForPhoto(
-    photoId,
-    activeCommentElements.commentsList,
-    activeCommentElements.emptyState,
-    // activeCommentElements.countBadge,
-    activeCommentUser,
-  );
+  const cached = photoComments.get(photoId);
+  if (cached) {
+    renderComments(cached);
+    return;
+  }
+
+  activeCommentElements.commentsList.replaceChildren();
+  activeCommentElements.emptyState.hidden = true;
+
+  const loadId = galleryLoadId;
+  void ensureCommentsLoaded(photoId).then(() => {
+    if (loadId !== galleryLoadId) return;
+    if (getActivePhotoIdFromGallery() !== photoId) return;
+    const comments = photoComments.get(photoId);
+    if (comments) renderComments(comments);
+  });
 }
 
-async function loadCommentsForPhoto(
-  photoId: string,
-  commentsList: HTMLUListElement,
-  emptyState: HTMLElement,
-  // countBadge: HTMLElement,
-  currentUser: GalleryUser,
-) {
-  const { data, error } = await supabase
-    .from("comments")
-    .select("id, content, user_id, author_name, author_email, created_at")
-    .eq("photo_id", photoId)
-    .order("created_at", { ascending: false });
+async function refreshCommentsForActivePhoto() {
+  const photoId = getActivePhotoIdFromGallery();
+  if (!photoId) return;
 
-  if (error) {
-    console.error("Error loading comments:", error);
-    return;
-  }
+  const loaded = await reloadCommentsForPhoto(photoId);
+  if (!loaded || getActivePhotoIdFromGallery() !== photoId) return;
+  renderComments(photoComments.get(photoId)!);
+}
 
-  commentsList.innerHTML = "";
-  // countBadge.replaceChildren();
+// Zeichnet die Kommentarliste neu (synchron, ersetzt den bisherigen Inhalt
+// vollständig, kann also nichts doppelt anhängen).
+function renderComments(comments: GalleryComment[]) {
+  if (!activeCommentElements) return;
+  const { commentsList, emptyState } = activeCommentElements;
+  const currentUser = activeCommentUser;
 
-  const commentNo = data?.length ?? 0;
-  if (commentNo > 0) {
-    const icon = document.createElement("i");
-    icon.className =
-      commentNo > 9 ? "bi bi-airplane-fill" : `bi bi-${commentNo}-circle-fill`;
-    // countBadge.appendChild(icon);
-  }
-
-  if (!data?.length) {
-    commentReactions.clear();
-    emptyState.hidden = false;
-    return;
-  }
-
-  emptyState.hidden = true;
-
-  await loadReactionsForComments(
-    data.map((comment: GalleryComment) => String(comment.id)),
-  );
+  commentsList.replaceChildren();
+  emptyState.hidden = comments.length > 0;
+  if (comments.length === 0) return;
 
   // Administratoren/Superuser: angezeigte Kommentare gelten als gelesen
   if (activeCommentIsAdmin && currentUser) {
-    void markCommentsRead(data, currentUser.id);
+    void markCommentsRead(comments, currentUser.id);
   }
 
-  data.forEach((comment: GalleryComment) => {
+  comments.forEach((comment: GalleryComment) => {
     const item = document.createElement("li");
     item.className = "comment-item";
     if (currentUser?.id && comment.user_id === currentUser.id) {
@@ -528,28 +648,48 @@ function getReactionState(commentId: string): CommentReactionState {
   return state;
 }
 
-async function loadReactionsForComments(commentIds: string[]) {
-  commentReactions.clear();
-  commentIds.forEach((id) => getReactionState(id));
-  if (commentIds.length === 0) return;
+// Lädt die Reaktionen zu den Kommentaren (comment_id -> Reaktionen)
+async function fetchReactionsForComments(commentIds: string[]) {
+  const byComment = new Map<string, CommentReaction[]>(
+    commentIds.map((id) => [id, []]),
+  );
+  if (commentIds.length === 0) return byComment;
 
-  const { data, error } = await supabase
-    .from("comment_reactions")
-    .select("comment_id, user_id, emoji, author_name, created_at")
-    .in("comment_id", commentIds)
-    .order("created_at", { ascending: true });
+  const results = await Promise.all(
+    chunk(commentIds, IN_FILTER_CHUNK_SIZE).map((ids) =>
+      supabase
+        .from("comment_reactions")
+        .select("comment_id, user_id, emoji, author_name, created_at")
+        .in("comment_id", ids)
+        .order("created_at", { ascending: true }),
+    ),
+  );
 
-  if (error) {
-    console.error("Error loading comment reactions:", error);
-    return;
-  }
-
-  data?.forEach((row: CommentReaction & { comment_id: string }) => {
-    getReactionState(String(row.comment_id)).reactions.push({
-      user_id: row.user_id,
-      emoji: row.emoji,
-      author_name: row.author_name,
+  results.forEach(({ data, error }) => {
+    if (error) {
+      console.error("Error loading comment reactions:", error);
+      return;
+    }
+    data?.forEach((row: CommentReaction & { comment_id: string }) => {
+      byComment.get(String(row.comment_id))?.push({
+        user_id: row.user_id,
+        emoji: row.emoji,
+        author_name: row.author_name,
+      });
     });
+  });
+  return byComment;
+}
+
+function applyReactions(
+  comments: GalleryComment[],
+  reactions: Map<string, CommentReaction[]>,
+) {
+  comments.forEach((comment) => {
+    const state = getReactionState(String(comment.id));
+    // Eine gerade gespeicherte eigene Reaktion nicht überschreiben
+    if (state.pending) return;
+    state.reactions = reactions.get(String(comment.id)) ?? [];
   });
 }
 
@@ -940,6 +1080,9 @@ function renderEditComment(
       }
 
       text.textContent = nextValue;
+      // Objekt stammt aus dem Zwischenspeicher: beim Zurückblättern bleibt
+      // der geänderte Text erhalten
+      comment.content = nextValue;
       resetCommentEditingState();
       return;
     }
@@ -985,6 +1128,13 @@ function renderEditComment(
     }
 
     item.remove();
+    const cached = photoComments.get(String(comment.photo_id));
+    if (cached) {
+      photoComments.set(
+        String(comment.photo_id),
+        cached.filter((entry) => entry.id !== comment.id),
+      );
+    }
     await refreshCommentsForActivePhoto();
   });
 
@@ -1134,18 +1284,42 @@ async function withSignedPhotoUrls(photos: any[]): Promise<any[]> {
 
 export async function loadPhotosOfMarker(entryId: string) {
   if (!entryId) return;
+  const loadId = resetGalleryComments();
 
   // Titel/Beschreibung werden hier frisch geladen, damit die Galerie beim
   // Sprachwechsel ohne Reload auf die passende Sprache umschalten kann.
-  const { data: entry, error: entryError } = await supabase
-    .from("entries")
-    .select("title, description, title_es, description_es, created_at")
-    .eq("id", entryId)
-    .single();
+  // Eintrag und Fotos werden parallel geladen.
+  const [
+    { data: entry, error: entryError },
+    { data, error },
+  ] = await Promise.all([
+    supabase
+      .from("entries")
+      .select("title, description, title_es, description_es, created_at")
+      .eq("id", entryId)
+      .single(),
+    supabase
+      .from("photos")
+      .select("id, user_id, taken_at, created_at, image_url, thumbnail_url")
+      .eq("entry_id", entryId)
+      .order("taken_at", { ascending: true }),
+  ]);
+
+  // Inzwischen wurde eine andere Galerie geöffnet
+  if (loadId !== galleryLoadId) return;
 
   if (entryError) {
     console.error(entryError);
   }
+
+  if (error) {
+    console.error(error);
+    return;
+  }
+
+  const photoIds = data.map((photo) => String(photo.id));
+  // Kommentare sofort (parallel zu signierten URLs und Likes) vorladen
+  void prefetchCommentsForGallery(photoIds, loadId);
 
   const title = localizeEntryField(entry, "title");
   const description = localizeEntryField(entry, "description");
@@ -1167,24 +1341,13 @@ export async function loadPhotosOfMarker(entryId: string) {
     date,
   );
 
-  const { data, error } = await supabase
-    .from("photos")
-    .select("id, user_id, taken_at, created_at, image_url, thumbnail_url")
-    .eq("entry_id", entryId)
-    .order("taken_at", { ascending: true });
-
-  if (error) {
-    console.error(error);
-    return;
-  }
-
-  const photos = await withSignedPhotoUrls(data);
   const user = await getUser();
-  await loadLikesForPhotos(
-    photos.map((photo) => String(photo.id)),
-    user?.id ?? null,
-  );
+  const [photos] = await Promise.all([
+    withSignedPhotoUrls(data),
+    loadLikesForPhotos(photoIds, user?.id ?? null),
+  ]);
 
+  if (loadId !== galleryLoadId) return;
   await renderPhotos(photos, description);
 }
 
@@ -1295,7 +1458,7 @@ async function renderPhotos(photos: any[], description: string) {
   activeCommentUser = currentUser;
   activeCommentIsAdmin =
     !!user && (role === "administrator" || role === "superuser");
-  currentGalleryPhotoId = firstPhoto.id;
+  currentGalleryPhotoId = firstPhoto ? String(firstPhoto.id) : null;
 
   // commentsToggle.title = t("commentsToggle");
 
@@ -1310,7 +1473,8 @@ async function renderPhotos(photos: any[], description: string) {
 
   submitCommentButton.onclick = async () => {
     const commentText = commentInput.value.trim();
-    if (!commentText) return;
+    // Doppeltipp/-klick darf den Kommentar nicht zweimal speichern
+    if (!commentText || submitCommentButton.disabled) return;
 
     if (!currentUser) {
       alert(t("loginRequiredComment"));
@@ -1323,6 +1487,7 @@ async function renderPhotos(photos: any[], description: string) {
       return;
     }
 
+    submitCommentButton.disabled = true;
     const { error } = await supabase.from("comments").insert({
       photo_id: activePhotoId,
       user_id: currentUser.id,
@@ -1330,6 +1495,7 @@ async function renderPhotos(photos: any[], description: string) {
       author_name: getCommentAuthorName(currentUser),
       author_email: currentUser.email,
     });
+    submitCommentButton.disabled = false;
 
     if (error) {
       console.error("Error saving comment:", error);
@@ -1369,7 +1535,7 @@ async function renderPhotos(photos: any[], description: string) {
     : -1;
   pendingStartPhotoId = null;
   swiper.slideTo(Math.max(0, startIndex), 0);
-  void refreshCommentsForActivePhoto();
+  showCommentsForActivePhoto();
   updateItemNo();
 
   // Erst jetzt (alle .item im DOM) die Bildquellen für das sichtbare Fenster
@@ -1571,7 +1737,7 @@ function ensureSwiper() {
   });
 
   swiper.on("slideChange", () => {
-    void refreshCommentsForActivePhoto();
+    showCommentsForActivePhoto();
     updateItemNo();
   });
 
