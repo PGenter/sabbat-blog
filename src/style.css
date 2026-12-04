@@ -961,10 +961,12 @@ path.leaflet-interactive:nth-child(2) {
   display: none;
 }
 
+/* Hinterlegung ragt per negativem Rand nach links/rechts hinaus, damit Text
+   und Schalter genau auf einer Linie mit den Zeilen darunter liegen */
 .notify-row--device {
   border-bottom: none;
   padding: 0.75rem 1rem;
-  margin-bottom: 0.75rem;
+  margin: 0 -1rem 0.75rem;
   border-radius: 12px;
   background: var(--gallery-background);
 }
@@ -1026,12 +1028,11 @@ path.leaflet-interactive:nth-child(2) {
 }
 
 .notify-switch:checked {
-  background: var(--gallery-text);
+  background: var(--gallery-accent);
 }
 
 .notify-switch:checked::after {
   transform: translateX(18px);
-  background: var(--gallery-accent);
 }
 
 .notify-switch:disabled {
