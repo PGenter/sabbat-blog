@@ -1062,3 +1062,83 @@ path.leaflet-interactive:nth-child(2) {
     border-top-right-radius: 16px;
   }
 }
+
+/* Hinweis "Benachrichtigungen aktivieren?" */
+.notify-prompt {
+  position: fixed;
+  left: 50%;
+  bottom: calc(1.5rem + env(safe-area-inset-bottom));
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  width: min(92vw, 560px);
+  box-sizing: border-box;
+  padding: 0.875rem 1rem;
+  border-radius: 16px;
+  background: var(--gallery-surface);
+  color: var(--gallery-text);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 1rem);
+  transition:
+    opacity 0.25s ease,
+    transform 0.25s ease;
+}
+
+.notify-prompt.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.notify-prompt > .bi {
+  font-size: 1.25rem;
+}
+
+.notify-prompt__text {
+  flex: 1 1 auto;
+  font-size: 0.95rem;
+}
+
+.notify-prompt__actions {
+  display: flex;
+  gap: 0.5rem;
+  flex: 0 0 auto;
+}
+
+.notify-prompt__later,
+.notify-prompt__enable {
+  border: none;
+  border-radius: 999px;
+  padding: 0.5rem 0.9rem;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.notify-prompt__later {
+  background: transparent;
+  color: var(--gallery-text-muted);
+}
+
+.notify-prompt__enable {
+  background: var(--gallery-text);
+  color: var(--gallery-accent);
+  font-weight: 500;
+}
+
+@media screen and (max-width: 600px) {
+  .notify-prompt {
+    flex-wrap: wrap;
+  }
+
+  .notify-prompt__text {
+    flex-basis: calc(100% - 2.5rem);
+  }
+
+  .notify-prompt__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

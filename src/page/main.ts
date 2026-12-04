@@ -20,9 +20,11 @@ import {
 } from "../lib/map.ts";
 import {
   disablePushOnThisDevice,
+  resetAutoPrompt,
   onNotificationOpen,
   registerServiceWorker,
   syncPushSubscription,
+  tryAutoEnablePush,
 } from "../lib/notifications.ts";
 import { setupNotificationSettings } from "../lib/notification-settings.ts";
 // Slider-Leiste entfernt
@@ -240,6 +242,7 @@ logoutButton.addEventListener("click", async () => {
   await disablePushOnThisDevice().catch((error) =>
     console.error("Abmelden der Benachrichtigungen fehlgeschlagen:", error),
   );
+  resetAutoPrompt();
   await supabase.auth.signOut();
   clearMarkers();
   await requireAuth();
@@ -354,6 +357,18 @@ onNotificationOpen((entryId, photoId) => {
 });
 
 await initMap();
+
+// Automatisch freigeschaltete User: Gerät anmelden bzw. einmalig fragen
+if (notificationSettings) {
+  const settingsUi = notificationSettings;
+  void tryAutoEnablePush(initialLanguage).then(async (result) => {
+    if (result === "prompt") {
+      window.setTimeout(() => settingsUi.showPrompt(), 1500);
+    } else if (result === "enabled") {
+      await settingsUi.refresh();
+    }
+  });
+}
 
 // setOnCountryChange((country) => {
 //   selectCountry(country);

@@ -18,8 +18,22 @@ webpush.setVapidDetails(
 
 const supabaseAdmin = createClient(
   Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+  getSecretKey(),
 );
+
+// Neuer Secret-Key (sb_secret_..., Standard-Key "default"). Der alte
+// service_role-Key dient nur noch als Ersatz, bis er abgeschaltet ist.
+function getSecretKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
+    if (typeof keys.default === "string" && keys.default) return keys.default;
+  } catch {
+    // ungültiges JSON -> Ersatz verwenden
+  }
+  const legacy = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!legacy) throw new Error("Kein Secret-Key für Supabase gefunden");
+  return legacy;
+}
 
 type Subscription = {
   id: string;

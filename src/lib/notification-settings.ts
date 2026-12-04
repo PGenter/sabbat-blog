@@ -9,6 +9,7 @@ import {
   getPermission,
   getPushSupport,
   loadNotificationSettings,
+  markAutoPromptDone,
   saveNotificationSettings,
   type NotificationKind,
   type NotificationSettings,
@@ -93,6 +94,8 @@ export function setupNotificationSettings(options: {
       } else {
         await disablePushOnThisDevice();
       }
+      // Bewusst entschieden -> nicht mehr automatisch nachfragen
+      markAutoPromptDone();
     } catch (error) {
       console.error("Benachrichtigungen umschalten fehlgeschlagen:", error);
       const message = error instanceof Error ? error.message : "";
@@ -141,5 +144,50 @@ export function setupNotificationSettings(options: {
     renderDevice(deviceSwitch.checked);
   }
 
-  return { refresh, applyTranslations };
+  // Hinweis "Benachrichtigungen aktivieren?" für automatisch freigeschaltete
+  // User (der Browser erlaubt die Abfrage nur nach einem Klick)
+  const prompt = document.getElementById("notify-prompt");
+  const promptEnable = document.getElementById("notify-prompt-enable");
+  const promptLater = document.getElementById("notify-prompt-later");
+
+  function hidePrompt() {
+    prompt?.classList.remove("is-visible");
+  }
+
+  function showPrompt() {
+    prompt?.classList.add("is-visible");
+  }
+
+  promptEnable?.addEventListener("click", async () => {
+    hidePrompt();
+    markAutoPromptDone();
+    try {
+      await enablePushOnThisDevice(getCurrentLanguage());
+    } catch (error) {
+      console.error("Aktivieren fehlgeschlagen:", error);
+    }
+    const subscription = await getDeviceSubscription();
+    renderDevice(!!subscription && getPermission() === "granted");
+  });
+
+  promptLater?.addEventListener("click", () => {
+    hidePrompt();
+    markAutoPromptDone();
+  });
+
+  function applyPromptTranslations() {
+    const text = document.getElementById("notify-prompt-text");
+    if (text) text.textContent = t("notifyPromptText");
+    if (promptEnable) promptEnable.textContent = t("notifyPromptEnable");
+    if (promptLater) promptLater.textContent = t("notifyPromptLater");
+  }
+
+  return {
+    refresh,
+    applyTranslations: () => {
+      applyTranslations();
+      applyPromptTranslations();
+    },
+    showPrompt,
+  };
 }

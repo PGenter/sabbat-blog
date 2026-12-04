@@ -187,6 +187,71 @@ export async function saveNotificationSettings(
   if (error) throw error;
 }
 
+// ---------------------------------------------------------------------------
+// Automatisches Aktivieren (notification_settings.auto_enable: Vielnutzer mit
+// mehr als 40 gesehenen Stationen und alle neuen User)
+// ---------------------------------------------------------------------------
+
+const AUTO_PROMPT_KEY = "sabbat-blog-push-auto-done";
+
+// Auf diesem Gerät nicht mehr automatisch nachfragen (aktiviert, abgelehnt
+// oder bewusst über die Glocke ausgeschaltet)
+export function markAutoPromptDone() {
+  try {
+    localStorage.setItem(AUTO_PROMPT_KEY, "1");
+  } catch {
+    // ohne localStorage wird eben erneut gefragt
+  }
+}
+
+// Beim Logout: nach dem nächsten Login wieder automatisch anmelden/fragen
+export function resetAutoPrompt() {
+  try {
+    localStorage.removeItem(AUTO_PROMPT_KEY);
+  } catch {
+    // egal
+  }
+}
+
+function isAutoPromptDone() {
+  try {
+    return localStorage.getItem(AUTO_PROMPT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Ergebnis:
+//   "enabled" – Gerät wurde ohne Rückfrage angemeldet (Erlaubnis lag vor)
+//   "prompt"  – Hinweis mit "Aktivieren"-Knopf zeigen (der Browser verlangt
+//               dafür einen Klick der Person)
+//   "none"    – nichts zu tun
+export async function tryAutoEnablePush(
+  language: Language,
+): Promise<"enabled" | "prompt" | "none"> {
+  if (isAutoPromptDone() || getPushSupport() !== "supported") return "none";
+  if (getPermission() === "denied") return "none";
+  if (await getDeviceSubscription()) return "none";
+
+  const { data, error } = await supabase
+    .from("notification_settings")
+    .select("auto_enable")
+    .maybeSingle();
+  if (error || !data?.auto_enable) return "none";
+
+  if (getPermission() === "granted") {
+    try {
+      await enablePushOnThisDevice(language);
+      markAutoPromptDone();
+      return "enabled";
+    } catch (err) {
+      console.error("Automatisches Aktivieren fehlgeschlagen:", err);
+      return "none";
+    }
+  }
+  return "prompt";
+}
+
 // Nach einem vollständigen Upload alle anderen über den neuen Eintrag
 // informieren. Fehler hier dürfen den Upload nicht als gescheitert zeigen.
 export async function notifyEntryPublished(entryId: string) {

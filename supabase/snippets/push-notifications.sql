@@ -64,6 +64,14 @@ create table if not exists public.notification_settings (
   updated_at       timestamptz not null default now()
 );
 
+-- auto_enable: Diese Person bekommt Benachrichtigungen ohne Umweg über die
+-- Glocke. Die App meldet das Gerät dann beim Öffnen der Karte selbst an
+-- (Browser-Erlaubnis vorhanden) bzw. zeigt einmalig einen Hinweis mit
+-- "Aktivieren"-Knopf. Ganz ohne Zustimmung geht es nicht: Jeder Browser
+-- verlangt, dass die Person die Erlaubnis einmal pro Gerät selbst erteilt.
+alter table public.notification_settings
+  add column if not exists auto_enable boolean not null default false;
+
 -- Merkt sich, für welche Einträge schon benachrichtigt wurde, damit ein
 -- Upload nie doppelt gemeldet wird.
 create table if not exists public.push_entry_notified (
@@ -109,6 +117,40 @@ create policy "notification_settings_update_own" on public.notification_settings
 
 -- Nur für Funktionen dieses Snippets, nicht für Clients.
 alter table public.push_entry_notified enable row level security;
+
+-- Automatisch aktivieren für alle, die bisher mehr als 40 Stationen gesehen
+-- haben (einmaliger Stand beim Ausführen dieses Snippets) ...
+insert into public.notification_settings (user_id, auto_enable)
+select v.user_id, true
+  from public.visited_entries v
+  join auth.users u on u.id = v.user_id
+ group by v.user_id
+having count(distinct v.entry_id) > 40
+on conflict (user_id) do update set auto_enable = true;
+
+-- ... und für alle neuen User
+create or replace function public.notification_settings_for_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.notification_settings (user_id, auto_enable)
+  values (new.id, true)
+  on conflict (user_id) do nothing;
+  return new;
+exception when others then
+  -- Anlegen eines Users darf hieran nie scheitern
+  raise warning 'notification_settings_for_new_user fehlgeschlagen: %', sqlerrm;
+  return new;
+end;
+$$;
+
+drop trigger if exists notification_settings_for_new_user on auth.users;
+create trigger notification_settings_for_new_user
+  after insert on auth.users
+  for each row execute function public.notification_settings_for_new_user();
 
 -- ---------------------------------------------------------------------------
 -- Geräte an- und abmelden

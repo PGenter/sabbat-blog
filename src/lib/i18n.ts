@@ -150,6 +150,10 @@ const translations = {
     notifyCommentReaction: "Reaktionen auf meine Kommentare",
     notifyFootnote:
       "Gilt für alle Geräte, auf denen du Benachrichtigungen eingeschaltet hast.",
+    notifyPromptText:
+      "Möchtest du über neue Stationen und Antworten benachrichtigt werden?",
+    notifyPromptEnable: "Aktivieren",
+    notifyPromptLater: "Nicht jetzt",
   },
   spanish: {
     cancel: "Cancelar",
@@ -299,6 +303,10 @@ const translations = {
     notifyCommentReaction: "reacciones a mis comentarios",
     notifyFootnote:
       "Se aplica a todos los dispositivos en los que hayas activado las notificaciones.",
+    notifyPromptText:
+      "¿Quieres recibir avisos de nuevas estaciones y respuestas?",
+    notifyPromptEnable: "Activar",
+    notifyPromptLater: "Ahora no",
   },
 } as const;
 
