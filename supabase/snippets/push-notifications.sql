@@ -118,14 +118,10 @@ create policy "notification_settings_update_own" on public.notification_settings
 -- Nur für Funktionen dieses Snippets, nicht für Clients.
 alter table public.push_entry_notified enable row level security;
 
--- Automatisch aktivieren für alle, die bisher mehr als 40 Stationen gesehen
--- haben (einmaliger Stand beim Ausführen dieses Snippets) ...
+-- Automatisch aktivieren für alle bestehenden User ...
 insert into public.notification_settings (user_id, auto_enable)
-select v.user_id, true
-  from public.visited_entries v
-  join auth.users u on u.id = v.user_id
- group by v.user_id
-having count(distinct v.entry_id) > 40
+select u.id, true
+  from auth.users u
 on conflict (user_id) do update set auto_enable = true;
 
 -- ... und für alle neuen User

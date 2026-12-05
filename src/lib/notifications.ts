@@ -188,8 +188,8 @@ export async function saveNotificationSettings(
 }
 
 // ---------------------------------------------------------------------------
-// Automatisches Aktivieren (notification_settings.auto_enable: Vielnutzer mit
-// mehr als 40 gesehenen Stationen und alle neuen User)
+// Automatisches Aktivieren (notification_settings.auto_enable: alle User,
+// bestehende wie neue)
 // ---------------------------------------------------------------------------
 
 const AUTO_PROMPT_KEY = "sabbat-blog-push-auto-done";
