@@ -419,3 +419,10 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/send-push/deno.json"
 entrypoint = "./functions/send-push/index.ts"
+
+[functions.compute-route]
+enabled = true
+# Prüft den Login selbst (nur Administrator/Superuser)
+verify_jwt = false
+import_map = "./functions/compute-route/deno.json"
+entrypoint = "./functions/compute-route/index.ts"

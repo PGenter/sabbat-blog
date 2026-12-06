@@ -762,6 +762,13 @@
   stroke-opacity: 1;
 }
 
+/* Fähren und Abschnitte ohne Straße: gleiche Farbe, gestrichelt */
+.route-dashed {
+  stroke: #a2ba2c;
+  stroke: color-mix(in srgb, var(--gallery-accent) 60%, #4a5a00);
+  stroke-opacity: 0.9;
+}
+
 .location-picker-banner {
   border: 1px solid var(--gallery-border);
   border-radius: 20px;
@@ -858,13 +865,15 @@
   transform: none;
 }
 
-/* Nebenaktion (Bilder auswählen): weiß mit Rand */
-.file-container .lg-button {
+/* Nebenaktion (Bilder auswählen, Position ändern): weiß mit Rand */
+.file-container .lg-button,
+.lg-button.secondary-btn {
   background: var(--gallery-surface);
   border: 1px solid var(--gallery-border);
 }
 
-.file-container .lg-button:hover {
+.file-container .lg-button:hover,
+.lg-button.secondary-btn:hover {
   background: var(--gallery-background);
 }
 

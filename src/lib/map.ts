@@ -82,6 +82,8 @@ let entrySectionById = new Map<string, CountryCode>();
 let entryIdByString = new Map<string, string>();
 let routeLine: L.Polyline;
 let routeGlow: L.Polyline;
+// Fähren und Abschnitte ohne Straße (gestrichelt)
+let routeDashed: L.Polyline;
 let routeAnimationFrame: number | null = null;
 let lastRouteKey: string | null = null;
 let activeMarkersRequestId = 0;
@@ -192,6 +194,16 @@ async function setupMap() {
     color: "#a2ba2c",
     opacity: 1,
     weight: 4,
+    interactive: false,
+    lineCap: "round",
+    lineJoin: "round",
+  }).addTo(map);
+  routeDashed = L.polyline([], {
+    className: "route-dashed",
+    color: "#a2ba2c",
+    opacity: 1,
+    weight: 3,
+    dashArray: "2 9",
     interactive: false,
     lineCap: "round",
     lineJoin: "round",
@@ -617,52 +629,241 @@ function openEntry(id: string) {
 
 /* ==========================================================================
    Route
+   Die Stationen eines Landes sind nach taken_at (frühestes Foto) sortiert.
+   Zwischen zwei Stationen wird die gespeicherte Autoroute aus entry_routes
+   gezeichnet (siehe supabase/snippets/entry-routes.sql); fehlt sie noch,
+   die Luftlinie. Fähren und Abschnitte ohne Straße erscheinen gestrichelt.
    ========================================================================== */
 
-function getRouteKey(entries: any[]) {
-  return entries.map((e) => e.id).join("-");
+type RouteStation = { id: string; latitude: number; longitude: number };
+type RouteMode = "road" | "ferry" | "direct";
+type StoredRoutePart = { mode: RouteMode; coords: [number, number][] };
+type StoredRoute = {
+  from_entry_id: string;
+  to_entry_id: string;
+  from_lat: number;
+  from_lng: number;
+  to_lat: number;
+  to_lng: number;
+  parts: StoredRoutePart[];
+};
+type DrawPart = { dashed: boolean; points: [number, number][] };
+
+const ROUTE_COLUMNS =
+  "from_entry_id, to_entry_id, from_lat, from_lng, to_lat, to_lng, parts";
+
+// Stationen des aktuell gezeichneten Landes (für das Nachladen der Route)
+let routeStations: RouteStation[] = [];
+let routeSection: string | null = null;
+// Länder, für die gerade Abschnitte berechnet werden bzw. für die mit genau
+// diesem Stand schon ein Versuch lief (verhindert Endlos-Aufrufe)
+const routeComputeRunning = new Set<string>();
+const routeComputeTried = new Map<string, string>();
+
+async function fetchRoutes(section: string): Promise<StoredRoute[]> {
+  const { data, error } = await supabase
+    .from("entry_routes")
+    .select(ROUTE_COLUMNS)
+    .eq("section", section);
+  if (error) {
+    // z. B. Tabelle noch nicht angelegt -> einfach Luftlinie zeigen
+    console.warn("Route konnte nicht geladen werden:", error.message);
+    return [];
+  }
+  return (data ?? []) as StoredRoute[];
 }
 
-function animateRoute(entries: any[]) {
-  if (!entries || entries.length < 2) return;
+function buildRoute(stations: RouteStation[], routes: StoredRoute[]) {
+  const byPair = new Map<string, StoredRoute>();
+  for (const r of routes) {
+    byPair.set(`${r.from_entry_id}>${r.to_entry_id}`, r);
+  }
 
+  const parts: DrawPart[] = [];
+  const keyParts: string[] = [];
+  let missing = 0;
+
+  for (let i = 0; i < stations.length - 1; i++) {
+    const from = stations[i];
+    const to = stations[i + 1];
+    const start: [number, number] = [from.latitude, from.longitude];
+    const end: [number, number] = [to.latitude, to.longitude];
+    const route = byPair.get(`${from.id}>${to.id}`);
+    const valid =
+      !!route &&
+      route.from_lat === from.latitude &&
+      route.from_lng === from.longitude &&
+      route.to_lat === to.latitude &&
+      route.to_lng === to.longitude &&
+      Array.isArray(route.parts) &&
+      route.parts.length > 0;
+
+    keyParts.push(`${from.id}:${start}>${to.id}:${end}:${valid ? 1 : 0}`);
+
+    if (!valid) {
+      missing++;
+      parts.push({ dashed: false, points: [start, end] });
+      continue;
+    }
+
+    route!.parts.forEach((part, index) => {
+      const points = part.coords.slice();
+      // Station mit der nächsten Straße verbinden (die Route beginnt am
+      // nächstgelegenen Straßenpunkt, nicht exakt am Marker)
+      if (index === 0) points.unshift(start);
+      if (index === route!.parts.length - 1) points.push(end);
+      parts.push({ dashed: part.mode !== "road", points });
+    });
+  }
+
+  return { parts, missing, key: keyParts.join("|") };
+}
+
+function drawRoute(stations: RouteStation[], routes: StoredRoute[], section: string) {
+  routeStations = stations;
+  routeSection = section;
+
+  const route = buildRoute(stations, routes);
+  if (route.key !== lastRouteKey) {
+    lastRouteKey = route.key;
+    animateRoute(route.parts);
+  }
+
+  if (route.missing > 0) void computeMissingRoutes(section, route.key);
+}
+
+// Für Administrator/Superuser: fehlende Abschnitte im Hintergrund berechnen
+// lassen und danach die Route neu zeichnen.
+async function computeMissingRoutes(section: string, key: string) {
+  if (routeComputeRunning.has(section)) return;
+  if (routeComputeTried.get(section) === key) return;
+  routeComputeTried.set(section, key);
+
+  const role = await getRole();
+  if (role !== "administrator" && role !== "superuser") return;
+
+  const computed = await requestRouteComputation(section);
+  if (computed > 0 && routeSection === section) {
+    const routes = await fetchRoutes(section);
+    if (routeSection === section) drawRoute(routeStations, routes, section);
+  }
+}
+
+// Ruft die Edge Function so lange auf, bis alle Abschnitte des Landes
+// berechnet sind (sie rechnet pro Aufruf nur eine begrenzte Anzahl).
+// Liefert die Zahl der neu berechneten Abschnitte.
+export async function requestRouteComputation(section: string): Promise<number> {
+  if (routeComputeRunning.has(section)) return 0;
+  routeComputeRunning.add(section);
+
+  let total = 0;
+  try {
+    for (let round = 0; round < 20; round++) {
+      const { data, error } = await supabase.functions.invoke("compute-route", {
+        body: { section },
+      });
+      if (error) {
+        console.warn("Route konnte nicht berechnet werden:", error.message);
+        break;
+      }
+      total += data?.computed ?? 0;
+      if (!data?.pending || data.pending <= 0) break;
+      if (!data.computed && !data.rateLimited) break;
+      // Rate-Limit von OpenRouteService: kurz warten
+      if (data.rateLimited) await new Promise((r) => setTimeout(r, 60_000));
+    }
+  } finally {
+    routeComputeRunning.delete(section);
+  }
+  return total;
+}
+
+// Ungefähre Länge in Grad (Längengrade nach Breite skaliert) - reicht, um die
+// Animation gleichmäßig über die Strecke zu verteilen.
+function segmentLength(a: [number, number], b: [number, number]) {
+  const k = Math.cos(((a[0] + b[0]) / 2) * (Math.PI / 180));
+  return Math.hypot(b[0] - a[0], (b[1] - a[1]) * k);
+}
+
+function animateRoute(parts: DrawPart[]) {
   if (routeAnimationFrame) {
     cancelAnimationFrame(routeAnimationFrame);
+    routeAnimationFrame = null;
   }
 
   routeGlow.setLatLngs([]);
   routeLine.setLatLngs([]);
+  routeDashed.setLatLngs([]);
 
-  const points = entries.map(
-    (e) => [e.latitude, e.longitude] as [number, number],
-  );
+  if (parts.length === 0) return;
+
+  // kumulierte Längen je Punkt
+  const lengths = parts.map((part) => {
+    const acc = [0];
+    for (let i = 1; i < part.points.length; i++) {
+      acc.push(acc[i - 1] + segmentLength(part.points[i - 1], part.points[i]));
+    }
+    return acc;
+  });
+  const totalLength = lengths.reduce((sum, acc) => sum + acc[acc.length - 1], 0);
+
+  function render(t: number) {
+    let remaining = t * totalLength;
+    const solid: [number, number][][] = [];
+    const dashed: [number, number][][] = [];
+    let lastStyle: boolean | null = null;
+
+    for (let p = 0; p < parts.length && remaining > 0; p++) {
+      const { points, dashed: isDashed } = parts[p];
+      const acc = lengths[p];
+      const partLength = acc[acc.length - 1];
+      let visible: [number, number][];
+
+      if (remaining >= partLength) {
+        visible = points;
+      } else {
+        let i = 1;
+        while (i < acc.length - 1 && acc[i] < remaining) i++;
+        const segment = acc[i] - acc[i - 1];
+        const f = segment > 0 ? (remaining - acc[i - 1]) / segment : 1;
+        const a = points[i - 1];
+        const b = points[i];
+        visible = [
+          ...points.slice(0, i),
+          [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f],
+        ];
+      }
+      remaining -= partLength;
+
+      // aufeinanderfolgende Teile gleicher Art zu einer Linie verbinden
+      const target = isDashed ? dashed : solid;
+      if (lastStyle === isDashed && target.length > 0) {
+        target[target.length - 1].push(...visible.slice(1));
+      } else {
+        target.push(visible.slice());
+      }
+      lastStyle = isDashed;
+    }
+
+    routeGlow.setLatLngs(solid);
+    routeLine.setLatLngs(solid);
+    routeDashed.setLatLngs(dashed);
+  }
+
+  if (totalLength === 0) {
+    render(1);
+    return;
+  }
 
   // Zeitbasiert: die ganze Route ist nach ROUTE_ANIMATION_MS gezeichnet,
   // unabhängig von der Zahl der Abschnitte und der Bildwiederholrate.
-  const segments = points.length - 1;
   const startTime = performance.now();
 
   function draw(now: number) {
     // Der Zeitstempel von requestAnimationFrame ist der Frame-Beginn und kann
     // vor startTime liegen – daher nach unten auf 0 begrenzen.
     const t = Math.min(Math.max((now - startTime) / ROUTE_ANIMATION_MS, 0), 1);
-    const position = t * segments;
-    const segmentIndex = Math.min(Math.floor(position), segments - 1);
-    const progress = position - segmentIndex;
-
-    const from = points[segmentIndex];
-    const to = points[segmentIndex + 1];
-    const current: L.LatLngExpression[] = [
-      ...points.slice(0, segmentIndex + 1),
-      [
-        from[0] + (to[0] - from[0]) * progress,
-        from[1] + (to[1] - from[1]) * progress,
-      ],
-    ];
-
-    routeGlow.setLatLngs(current);
-    routeLine.setLatLngs(current);
-
+    render(t);
     routeAnimationFrame = t < 1 ? requestAnimationFrame(draw) : null;
   }
 
@@ -796,6 +997,9 @@ async function showEditMenu(entryId: string, currentTitle: string) {
           <button class="nav-button lg-button" id="save-edit-btn"><i class="bi bi-check"></i>${t(
             "save",
           )}</button>
+          <button class="nav-button lg-button secondary-btn" id="move-entry-btn"><i class="bi bi-geo-alt"></i>${t(
+            "changePosition",
+          )}</button>
           ${
             role === "administrator"
               ? `<button class="nav-button lg-button delete-btn" id="delete-entry-btn"><i class="bi bi-trash"></i>${t(
@@ -817,6 +1021,9 @@ async function showEditMenu(entryId: string, currentTitle: string) {
   const deleteBtn = document.getElementById(
     "delete-entry-btn",
   ) as HTMLButtonElement | null;
+  const moveBtn = document.getElementById(
+    "move-entry-btn",
+  ) as HTMLButtonElement;
 
   titleInput.value = currentTitle;
 
@@ -854,6 +1061,52 @@ async function showEditMenu(entryId: string, currentTitle: string) {
       alert(t("save"));
       closeModal();
       // Marker, Liste und Route neu laden
+      await refreshMarkers();
+    }
+  };
+
+  // Station verschieben: Marker auf der Karte neu setzen, Koordinaten (und
+  // ggf. das Land) speichern. Die angrenzenden Routenabschnitte passen danach
+  // nicht mehr und werden beim Neuladen der Karte neu berechnet.
+  moveBtn.onclick = async () => {
+    const item = entryItems.get(entryId);
+    if (!item) return;
+    closeModal();
+
+    // Den bisherigen Marker ausblenden, solange der verschiebbare Marker
+    // an seiner Stelle steht
+    const original = markers.get(entryId);
+    original?.setOpacity(0);
+    const picked = await pickLocationOnMap({
+      initial: { lat: item.latitude, lng: item.longitude },
+      hint: t("movePositionHint"),
+    });
+    original?.setOpacity(1);
+    if (!picked) return;
+
+    const section = await determineSection(picked.lat, picked.lng);
+    if (!isCountryCode(section)) {
+      alert(t("positionOutsideCountries"));
+      return;
+    }
+
+    const oldSection = currentCountry;
+    const { error } = await supabase
+      .from("entries")
+      .update({ latitude: picked.lat, longitude: picked.lng, section })
+      .eq("id", entryId);
+
+    if (error) {
+      console.error("Error moving entry:", error);
+      alert(t("errorSaving") + error.message);
+      return;
+    }
+
+    // Station hat das Land gewechselt: Route des alten Landes schließen
+    if (section !== oldSection) {
+      void requestRouteComputation(oldSection);
+      selectCountry(section);
+    } else {
       await refreshMarkers();
     }
   };
@@ -938,15 +1191,22 @@ async function loadMarkersInView() {
   if (!currentCountry) return;
 
   const requestId = ++activeMarkersRequestId;
+  const section = currentCountry;
 
-  const { data, error } = await supabase
-    .from("entries")
-    .select(
-      "id, latitude, longitude, title, description, title_es, description_es, user_id, taken_at, created_at, visited_entries(count), photos!photos_entry_id_fkey(count), photo_likes!photo_likes_entry_id_fkey(count)",
-    )
-    .eq("section", currentCountry)
-    .order("created_at", { ascending: true })
-    .limit(MAX_ENTRIES_PER_COUNTRY);
+  // Reihenfolge der Route: frühestes Foto der Station (taken_at), bei
+  // Gleichstand der Upload-Zeitpunkt
+  const [{ data, error }, routes] = await Promise.all([
+    supabase
+      .from("entries")
+      .select(
+        "id, latitude, longitude, title, description, title_es, description_es, user_id, taken_at, created_at, visited_entries(count), photos!photos_entry_id_fkey(count), photo_likes!photo_likes_entry_id_fkey(count)",
+      )
+      .eq("section", section)
+      .order("taken_at", { ascending: true, nullsFirst: false })
+      .order("created_at", { ascending: true })
+      .limit(MAX_ENTRIES_PER_COUNTRY),
+    fetchRoutes(section),
+  ]);
 
   if (error) {
     console.error(error);
@@ -957,15 +1217,16 @@ async function loadMarkersInView() {
     return;
   }
 
-  // Nummern laufen chronologisch (älteste Station = 1) und entsprechen damit
-  // der Reihenfolge der Route.
+  // Nummern laufen chronologisch nach Aufnahmedatum (älteste Station = 1)
+  // und entsprechen damit der Reihenfolge der Route.
   entryItems.clear();
   data.forEach((entry: any, index: number) => {
     entryItems.set(entry.id, {
       id: entry.id,
       number: index + 1,
       title: localizeEntryField(entry, "title"),
-      createdAt: entry.created_at,
+      // angezeigtes Datum = Aufnahmedatum (passt zur Reihenfolge der Route)
+      createdAt: entry.taken_at ?? entry.created_at,
       latitude: entry.latitude,
       longitude: entry.longitude,
       images: entry.photos?.[0]?.count ?? 0,
@@ -1013,12 +1274,7 @@ async function loadMarkersInView() {
     );
   }
 
-  const routeKey = getRouteKey(data);
-
-  if (routeKey !== lastRouteKey) {
-    lastRouteKey = routeKey;
-    animateRoute(data);
-  }
+  drawRoute(data as RouteStation[], routes, section);
 }
 
 export async function refreshLanguage() {
@@ -1117,11 +1373,12 @@ type EntryOverview = {
   longitude: number | null;
 };
 
-// Schlanke Übersicht aller Stationen, neueste zuerst.
+// Schlanke Übersicht aller Stationen, neueste (nach Aufnahmedatum) zuerst.
 async function loadEntryOverview(): Promise<EntryOverview[]> {
   const { data, error } = await supabase
     .from("entries")
     .select("id, section, latitude, longitude")
+    .order("taken_at", { ascending: false, nullsFirst: false })
     .order("created_at", { ascending: false });
 
   if (error) {
@@ -1205,6 +1462,7 @@ export function clearMarkers() {
   markers.clear();
   routeGlow.setLatLngs([]);
   routeLine.setLatLngs([]);
+  routeDashed.setLatLngs([]);
 }
 
 let locationPickerBanner: HTMLDivElement | null = null;
@@ -1231,7 +1489,11 @@ function ensureLocationPickerBanner(): HTMLDivElement {
 // Der vorläufige Marker (gleiches Icon wie im Edit Mode) kann per Drag oder erneutem Klick
 // verschoben werden, bleibt dabei auch über Zoom-Änderungen hinweg an Ort und Stelle und wird
 // erst über den OK-Button endgültig übernommen bzw. über Cancel/Escape verworfen.
-export function pickLocationOnMap(): Promise<{
+// Mit options.initial startet der Marker an einer bestehenden Position (Station
+// im Edit-Mode verschieben), options.hint ersetzt den Hinweistext.
+export function pickLocationOnMap(
+  options: { initial?: { lat: number; lng: number }; hint?: string } = {},
+): Promise<{
   lat: number;
   lng: number;
 } | null> {
@@ -1255,9 +1517,9 @@ export function pickLocationOnMap(): Promise<{
     let tempMarker: L.Marker | null = null;
 
     function updateHint() {
-      text.textContent = tempMarker
-        ? t("adjustLocationHint")
-        : t("pickLocationHint");
+      text.textContent =
+        options.hint ??
+        (tempMarker ? t("adjustLocationHint") : t("pickLocationHint"));
     }
 
     confirmBtn.textContent = t("confirmLocation");
@@ -1289,7 +1551,11 @@ export function pickLocationOnMap(): Promise<{
         className: "temp-location-marker",
       });
 
-      tempMarker = L.marker(latlng, { icon, draggable: true }).addTo(map);
+      tempMarker = L.marker(latlng, {
+        icon,
+        draggable: true,
+        zIndexOffset: 10000,
+      }).addTo(map);
       confirmBtn.style.display = "";
       updateHint();
     }
@@ -1322,6 +1588,10 @@ export function pickLocationOnMap(): Promise<{
     function onKeydown(e: KeyboardEvent) {
       if (e.key === "Escape") onCancel();
       if (e.key === "Enter") onConfirm();
+    }
+
+    if (options.initial) {
+      placeMarker(L.latLng(options.initial.lat, options.initial.lng));
     }
 
     map.on("click", onMapClick);
