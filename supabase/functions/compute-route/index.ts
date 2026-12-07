@@ -2,6 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import {
   buildParts,
   directPart,
+  distanceM,
   ferryCandidates,
   findCoasts,
   splitRouteAt,
@@ -46,6 +47,8 @@ const MAX_COAST_TRIES = 3;
 // Eine Station im Wasser darf so weit (Meter) neben der Route der Nachbarn
 // liegen, damit diese Route geteilt wird
 const THROUGH_MAX_DISTANCE_M = 15000;
+// Ohne Straße darf eine Station so weit (Meter) vom Fährhafen entfernt liegen
+const PORT_WITHOUT_ROAD_M = 5000;
 // Sicherheitsnetz wie in der App (MAX_ENTRIES_PER_COUNTRY)
 const MAX_ENTRIES = 500;
 
@@ -262,11 +265,12 @@ async function computeLeg(leg: LegInput): Promise<LegResult> {
     // Normalfall: Autoroute (inkl. Fähren, die in OpenStreetMap für Autos
     // eingetragen sind)
     if (direct.kind !== "no-route") return direct;
-
-    // Fähre, die OpenRouteService nicht kennt (z. B. Wellington - Picton)
-    const ferry = await knownFerryRoute(from, to);
-    if (ferry) return ferry;
   }
+
+  // Fähre, die OpenRouteService nicht kennt (z. B. Wellington - Picton,
+  // Denarau - Malolo Lailai); auch für Inseln ohne Straße
+  const ferry = await knownFerryRoute(from, to);
+  if (ferry) return ferry;
 
   // Station im Wasser (z. B. Foto auf der Fähre): die Route der Nachbarn
   // "durch" diese Station berechnen und an der nächstgelegenen Stelle teilen.
@@ -310,6 +314,29 @@ async function computeLeg(leg: LegInput): Promise<LegResult> {
 
   // Keine Autoroute: bis zur Küste fahren, dann übers Wasser
   return coastRoute(from, to, fromOffshore, toOffshore);
+}
+
+// Weg zwischen Station und Fährhafen: per Auto, oder - auf kleinen Inseln
+// ohne Straßen (z. B. Malolo Lailai) - als kurze gestrichelte Linie
+async function portRoute(
+  station: number[],
+  port: LatLng,
+  direction: "to-port" | "from-port",
+): Promise<{ kind: "ok"; parts: RoutePart[]; distanceM: number | null } | null> {
+  const portCoord = [port[1], port[0]];
+  const road = direction === "to-port"
+    ? await fetchDirections(station, portCoord)
+    : await fetchDirections(portCoord, station);
+  if (road.kind === "ok") return road;
+  const stationLatLng: LatLng = [station[1], station[0]];
+  if (distanceM(stationLatLng, port) > PORT_WITHOUT_ROAD_M) return null;
+  const link: RoutePart = {
+    mode: "direct",
+    coords: direction === "to-port"
+      ? [roundLatLng(stationLatLng), roundLatLng(port)]
+      : [roundLatLng(port), roundLatLng(stationLatLng)],
+  };
+  return { kind: "ok", parts: [link], distanceM: null };
 }
 
 // Autoroute zwischen zwei Stationen, notfalls über eine bekannte Fähre
@@ -397,10 +424,10 @@ async function coastRoute(
 // Abschnitt über eine bekannte Autofähre: Auto zum Hafen, Fähre, Auto weiter
 async function knownFerryRoute(from: Station, to: Station): Promise<LegResult | null> {
   for (const ferry of ferryCandidates(from, to)) {
-    const toPort = await fetchDirections(coord(from), [ferry.start[1], ferry.start[0]]);
-    if (toPort.kind !== "ok") continue;
-    const fromPort = await fetchDirections([ferry.end[1], ferry.end[0]], coord(to));
-    if (fromPort.kind !== "ok") continue;
+    const toPort = await portRoute(coord(from), ferry.start, "to-port");
+    if (!toPort) continue;
+    const fromPort = await portRoute(coord(to), ferry.end, "from-port");
+    if (!fromPort) continue;
     return {
       kind: "ok",
       parts: [

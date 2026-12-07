@@ -215,6 +215,23 @@ export const KNOWN_FERRIES: KnownFerry[] = [
       [-41.2845, 174.006],
     ],
   },
+  {
+    // South Sea Cruises u. a.: Port Denarau - Malolo Lailai (Musket Cove)
+    name: "Denarau - Malolo Lailai",
+    ports: [
+      [-17.7735, 177.383],
+      [-17.768, 177.188],
+    ],
+    path: [
+      [-17.7735, 177.383],
+      [-17.768, 177.36],
+      [-17.76, 177.33],
+      [-17.752, 177.27],
+      [-17.755, 177.225],
+      [-17.758, 177.205],
+      [-17.768, 177.188],
+    ],
+  },
 ];
 
 // Passende bekannte Fähre für einen Abschnitt: der eine Hafen liegt näher an
@@ -228,11 +245,15 @@ export function ferryCandidates(from: Station, to: Station) {
     const forward = distanceM(a, p0) + distanceM(p1, b);
     const backward = distanceM(a, p1) + distanceM(p0, b);
     const direct = distanceM(a, b);
+    const isForward = forward <= backward;
     const cost = Math.min(forward, backward);
-    // Fähre nur, wenn sie kein großer Umweg ist
+    // Fähre nur, wenn sie kein großer Umweg ist und beide Häfen jeweils
+    // näher an "ihrer" Station liegen als die Stationen beieinander
+    const [start, end] = isForward ? [p0, p1] : [p1, p0];
     if (cost > direct * 1.5 + 50_000) continue;
+    if (distanceM(a, start) >= direct || distanceM(end, b) >= direct) continue;
     result.push(
-      forward <= backward
+      isForward
         ? { start: p0, end: p1, path: ferry.path, cost }
         : { start: p1, end: p0, path: [...ferry.path].reverse(), cost },
     );
