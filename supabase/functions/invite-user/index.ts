@@ -5,6 +5,26 @@ import { createClient } from "@supabase/supabase-js";
 // auf die lokale Dev-URL überschreiben.
 const APP_URL = Deno.env.get("APP_URL") ?? "https://koala-kiwi-coconut.de";
 
+// Admin-Client mit dem neuen Secret-Key (sb_secret_..., Standard-Key
+// "default"). Der alte service_role-Key dient nur noch als Ersatz, bis er
+// abgeschaltet ist.
+const supabaseAdmin = createClient(
+  Deno.env.get("SUPABASE_URL")!,
+  getSecretKey(),
+);
+
+function getSecretKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
+    if (typeof keys.default === "string" && keys.default) return keys.default;
+  } catch {
+    // ungültiges JSON -> Ersatz verwenden
+  }
+  const legacy = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!legacy) throw new Error("Kein Secret-Key für Supabase gefunden");
+  return legacy;
+}
+
 Deno.serve(async (req) => {
   // --- CORS Preflight ---
   if (req.method === "OPTIONS") {
@@ -22,15 +42,12 @@ Deno.serve(async (req) => {
 
   const token = authHeader.replace("Bearer ", "");
 
-  const supabaseUserClient = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_ANON_KEY")!,
-  );
-
+  // Token des eingeloggten Users prüfen (geht auch mit dem Secret-Key, der
+  // alte anon-Key wird dafür nicht mehr gebraucht)
   const {
     data: { user },
     error: userError,
-  } = await supabaseUserClient.auth.getUser(token);
+  } = await supabaseAdmin.auth.getUser(token);
 
   if (userError || !user) {
     return jsonResponse({ error: "Zugang verweigert", code: "UNAUTHORIZED" }, 401);
@@ -51,12 +68,6 @@ Deno.serve(async (req) => {
   }
 
   const displayName = firstName + " " + lastName;
-
-  // --- Admin Client (Service Role) ---
-  const supabaseAdmin = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-  );
 
   const { data, error } = await supabaseAdmin.auth.admin.inviteUserByEmail(
     email,
