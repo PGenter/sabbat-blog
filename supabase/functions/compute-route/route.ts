@@ -160,31 +160,89 @@ export function samplesBetween(from: Station, to: Station, count: number) {
 }
 
 // land[i] = Stichprobe i (auf der Luftlinie von der Start- zur Zielstation)
-// liegt an einer Straße. Gesucht sind Küstenpunkte für die Überfahrt:
-// - toIndex: erste Straße nach dem letzten Wasser (Küste auf der Zielseite),
-//   -1 wenn die Zielstation selbst am Wasser liegt
-// - fromCandidates: letzte Straße vor einem Wasserstück, beginnend mit dem
-//   Wasserstück direkt vor der Zielküste. So wird z. B. eine Bucht direkt
-//   hinter der Startstation nicht schon für die Überfahrt gehalten; die
-//   Autoroute fährt außen herum. Ist ein Kandidat nicht per Auto erreichbar
-//   (andere Insel), wird der nächste probiert.
+// liegt an einer Straße. Liefert mögliche Küstenpunkte für die Überfahrt:
+// - fromCandidates: letzte Straße vor einem Wasserstück, das Wasserstück
+//   direkt vor dem Ziel zuerst (Anreise zu einer Insel: möglichst weit
+//   fahren, erst kurz vor der Insel übersetzen)
+// - toCandidates: erste Straße nach einem Wasserstück, das Wasserstück direkt
+//   hinter dem Start zuerst (Abreise von einer Insel: auf kürzestem Weg
+//   zurück ans Festland, dann fahren)
+// Welche davon per Auto erreichbar sind, prüft die Edge Function.
 // null = kein Wasser gefunden.
 export function findCoasts(
   land: boolean[],
-): { fromCandidates: number[]; toIndex: number } | null {
-  const lastWater = land.lastIndexOf(false);
-  if (lastWater === -1) return null;
+): { fromCandidates: number[]; toCandidates: number[] } | null {
+  if (!land.includes(false)) return null;
 
   const fromCandidates: number[] = [];
-  for (let i = lastWater; i >= 0; i--) {
+  const toCandidates: number[] = [];
+  for (let i = 1; i < land.length; i++) {
     // Beginn eines Wasserstücks: davor liegt Land
-    if (!land[i] && i > 0 && land[i - 1]) fromCandidates.push(i - 1);
+    if (!land[i] && land[i - 1]) fromCandidates.unshift(i - 1);
+    // Ende eines Wasserstücks: danach liegt Land
+    if (land[i] && !land[i - 1]) toCandidates.push(i);
   }
+  return { fromCandidates, toCandidates };
+}
 
-  return {
-    fromCandidates,
-    toIndex: lastWater + 1 < land.length ? lastWater + 1 : -1,
-  };
+// Bekannte Autofähren, die OpenRouteService nicht routet. ports: [lat, lng]
+// der Terminals, path: ungefährer Kurs von ports[0] nach ports[1].
+export type KnownFerry = { name: string; ports: [LatLng, LatLng]; path: LatLng[] };
+
+export const KNOWN_FERRIES: KnownFerry[] = [
+  {
+    // Interislander/Bluebridge: Wellington - Picton (durch den Tory Channel)
+    name: "Cook Strait",
+    ports: [
+      [-41.2615, 174.789],
+      [-41.2845, 174.006],
+    ],
+    path: [
+      [-41.2615, 174.789],
+      [-41.29, 174.815],
+      [-41.33, 174.835],
+      [-41.365, 174.835],
+      [-41.385, 174.75],
+      [-41.36, 174.6],
+      [-41.31, 174.47],
+      [-41.208, 174.325],
+      [-41.218, 174.27],
+      [-41.225, 174.21],
+      [-41.215, 174.16],
+      [-41.205, 174.125],
+      [-41.235, 174.075],
+      [-41.265, 174.03],
+      [-41.2845, 174.006],
+    ],
+  },
+];
+
+// Passende bekannte Fähre für einen Abschnitt: der eine Hafen liegt näher an
+// der Startstation, der andere näher am Ziel (Fahrtrichtung beachtet).
+export function ferryCandidates(from: Station, to: Station) {
+  const a: LatLng = [from.latitude, from.longitude];
+  const b: LatLng = [to.latitude, to.longitude];
+  const result: { start: LatLng; end: LatLng; path: LatLng[]; cost: number }[] = [];
+  for (const ferry of KNOWN_FERRIES) {
+    const [p0, p1] = ferry.ports;
+    const forward = distanceM(a, p0) + distanceM(p1, b);
+    const backward = distanceM(a, p1) + distanceM(p0, b);
+    const direct = distanceM(a, b);
+    const cost = Math.min(forward, backward);
+    // Fähre nur, wenn sie kein großer Umweg ist
+    if (cost > direct * 1.5 + 50_000) continue;
+    result.push(
+      forward <= backward
+        ? { start: p0, end: p1, path: ferry.path, cost }
+        : { start: p1, end: p0, path: [...ferry.path].reverse(), cost },
+    );
+  }
+  return result.sort((x, y) => x.cost - y.cost);
+}
+
+export function distanceM(a: LatLng, b: LatLng) {
+  const k = Math.cos((((a[0] + b[0]) / 2) * Math.PI) / 180);
+  return Math.hypot(b[0] - a[0], (b[1] - a[1]) * k) * 111_320;
 }
 
 // Kürzester Abstand (Meter, Näherung) eines Punktes zu einer Route und die
