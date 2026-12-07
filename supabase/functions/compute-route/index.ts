@@ -135,7 +135,7 @@ Deno.serve(async (req) => {
   // --- Vorhandene Abschnitte prüfen und aufräumen ---
   const { data: existing, error: existingError } = await supabaseAdmin
     .from("entry_routes")
-    .select("from_entry_id, to_entry_id, from_lat, from_lng, to_lat, to_lng")
+    .select("from_entry_id, to_entry_id, from_lat, from_lng, to_lat, to_lng, parts")
     .eq("section", section);
 
   if (existingError) {
@@ -185,19 +185,33 @@ Deno.serve(async (req) => {
     }
     const offshore = await findOffshoreStations([...involved.values()]);
 
+    // Gültige Abschnitte (gespeichert oder in diesem Aufruf berechnet), um
+    // bei der Abreise von einer Insel den Anreiseweg wiederzuverwenden
+    const legParts = new Map<string, RoutePart[]>();
+    for (let i = 0; i < pairs.length; i++) {
+      const [a, b] = pairs[i];
+      const route = stored.get(pairKey(a.id, b.id));
+      if (route?.parts && routeMatches(route, a, b)) {
+        legParts.set(pairKey(a.id, b.id), route.parts);
+      }
+    }
+
     for (const [from, to] of legs) {
       const i = position.get(String(from.id))!;
+      const prev = stations[i - 1] ?? null;
       const result = await computeLeg({
-        prev: stations[i - 1] ?? null,
+        prev,
         from,
         to,
         next: stations[i + 2] ?? null,
         offshore,
+        arrivalParts: prev ? legParts.get(pairKey(prev.id, from.id)) ?? null : null,
       });
       if (result.kind !== "ok") {
         failed++;
         continue;
       }
+      legParts.set(pairKey(from.id, to.id), result.parts);
 
       const { error } = await supabaseAdmin.from("entry_routes").upsert({
         from_entry_id: from.id,
@@ -251,6 +265,8 @@ type LegInput = {
   to: Station;
   next: Station | null;
   offshore: Set<string>;
+  // Abschnitt prev -> from (für den Rückweg von einer Insel)
+  arrivalParts: RoutePart[] | null;
 };
 
 async function computeLeg(leg: LegInput): Promise<LegResult> {
@@ -271,6 +287,13 @@ async function computeLeg(leg: LegInput): Promise<LegResult> {
   // Denarau - Malolo Lailai); auch für Inseln ohne Straße
   const ferry = await knownFerryRoute(from, to);
   if (ferry) return ferry;
+
+  // Abreise von einer Insel: auf demselben Weg zurück, auf dem man gekommen
+  // ist (Boote fahren meist hin und zurück zum selben Anleger)
+  if (leg.arrivalParts) {
+    const back = await returnRoute(leg.arrivalParts, to);
+    if (back) return back;
+  }
 
   // Station im Wasser (z. B. Foto auf der Fähre): die Route der Nachbarn
   // "durch" diese Station berechnen und an der nächstgelegenen Stelle teilen.
@@ -337,6 +360,37 @@ async function portRoute(
       : [roundLatLng(port), roundLatLng(stationLatLng)],
   };
   return { kind: "ok", parts: [link], distanceM: null };
+}
+
+// Den Anreiseweg ab der letzten Überfahrt umkehren und vom Ausgangshafen per
+// Auto zum Ziel fahren.
+async function returnRoute(
+  arrival: RoutePart[],
+  to: Station,
+): Promise<LegResult | null> {
+  let k = -1;
+  for (let i = arrival.length - 1; i >= 0; i--) {
+    if (arrival[i].mode !== "road") {
+      k = i;
+      break;
+    }
+  }
+  if (k === -1) return null;
+
+  const crossing = arrival[k];
+  const harbour = crossing.coords[0];
+  const road = await fetchDirections([harbour[1], harbour[0]], coord(to));
+  if (road.kind !== "ok") return null;
+
+  const reversed = arrival
+    .slice(k)
+    .reverse()
+    .map((part) => ({ mode: part.mode, coords: [...part.coords].reverse() }));
+  return {
+    kind: "ok",
+    parts: [...reversed, ...road.parts],
+    distanceM: road.distanceM,
+  };
 }
 
 // Autoroute zwischen zwei Stationen, notfalls über eine bekannte Fähre

@@ -17,6 +17,7 @@ export type StoredRoute = {
   from_lng: number;
   to_lat: number;
   to_lng: number;
+  parts?: RoutePart[];
 };
 
 // OpenRouteService "waytype" 9 = Fähre
