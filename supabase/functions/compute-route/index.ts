@@ -3,6 +3,7 @@ import {
   buildParts,
   directPart,
   findCoasts,
+  splitRouteAt,
   type LatLng,
   pairKey,
   roundLatLng,
@@ -29,8 +30,8 @@ const ORS_BASE = "https://api.heigit.org/openrouteservice/v2";
 const DIRECTIONS_URL = `${ORS_BASE}/directions/driving-car/geojson`;
 const SNAP_URL = `${ORS_BASE}/snap/driving-car/json`;
 
-// Pro Abschnitt bis zu 4 Anfragen (Snap + Route, bei Wasser Snap + 2 Routen)
-const MAX_PER_CALL = 8;
+// Pro Abschnitt meist 1 Anfrage, bei Wasser bis zu ~7
+const MAX_PER_CALL = 6;
 // OpenRouteService erlaubt im Gratis-Plan rund 40 Routen pro Minute
 const ORS_SPACING_MS = 1600;
 // Liegt eine Station weiter (Meter) von der nächsten Straße entfernt, gilt
@@ -39,6 +40,11 @@ const STATION_SNAP_RADIUS_M = 2000;
 // Suche nach den Küsten auf der Luftlinie: Zahl der Stichproben und Umkreis
 const COAST_SAMPLES = 60;
 const SAMPLE_SNAP_RADIUS_M = 1000;
+// So viele Küstenpunkte werden höchstens per Auto angefahren (Startseite)
+const MAX_COAST_TRIES = 3;
+// Eine Station im Wasser darf so weit (Meter) neben der Route der Nachbarn
+// liegen, damit diese Route geteilt wird
+const THROUGH_MAX_DISTANCE_M = 15000;
 // Sicherheitsnetz wie in der App (MAX_ENTRIES_PER_COUNTRY)
 const MAX_ENTRIES = 500;
 
@@ -164,20 +170,26 @@ Deno.serve(async (req) => {
   try {
     // Stationen ohne Straße in der Nähe (z. B. Foto auf der Fähre mitten im
     // Wasser) bekommen keine Autoroute bis zum Marker
+    // inkl. Nachbarn (für Routen "durch" eine Station im Wasser)
+    const position = new Map(stations.map((s, i) => [String(s.id), i]));
     const involved = new Map<string, Station>();
     for (const [a, b] of legs) {
-      involved.set(String(a.id), a);
-      involved.set(String(b.id), b);
+      const i = position.get(String(a.id))!;
+      for (const s of stations.slice(Math.max(0, i - 1), i + 3)) {
+        involved.set(String(s.id), s);
+      }
     }
     const offshore = await findOffshoreStations([...involved.values()]);
 
     for (const [from, to] of legs) {
-      const result = await computeLeg(
+      const i = position.get(String(from.id))!;
+      const result = await computeLeg({
+        prev: stations[i - 1] ?? null,
         from,
         to,
-        offshore.has(String(from.id)),
-        offshore.has(String(to.id)),
-      );
+        next: stations[i + 2] ?? null,
+        offshore,
+      });
       if (result.kind !== "ok") {
         failed++;
         continue;
@@ -229,29 +241,84 @@ type LegResult =
   | { kind: "ok"; parts: RoutePart[]; distanceM: number | null }
   | { kind: "error" };
 
-async function computeLeg(
-  from: Station,
-  to: Station,
-  fromOffshore: boolean,
-  toOffshore: boolean,
-): Promise<LegResult> {
+type LegInput = {
+  prev: Station | null;
+  from: Station;
+  to: Station;
+  next: Station | null;
+  offshore: Set<string>;
+};
+
+async function computeLeg(leg: LegInput): Promise<LegResult> {
+  const { prev, from, to, next, offshore } = leg;
+  const fromOffshore = offshore.has(String(from.id));
+  const toOffshore = offshore.has(String(to.id));
+  const isLand = (s: Station | null): s is Station =>
+    !!s && !offshore.has(String(s.id));
+
   if (!fromOffshore && !toOffshore) {
-    const direct = await fetchDirections(
-      [from.longitude, from.latitude],
-      [to.longitude, to.latitude],
-    );
+    const direct = await fetchDirections(coord(from), coord(to));
     // Normalfall: Autoroute (inkl. Fähren, die in OpenStreetMap für Autos
     // eingetragen sind)
-    if (direct.kind === "ok") return direct;
-    if (direct.kind === "error") return direct;
+    if (direct.kind !== "no-route") return direct;
   }
-  // Keine durchgehende Autoroute: bis zur Küste fahren, dann übers Wasser
+
+  // Station im Wasser (z. B. Foto auf der Fähre): die Route der Nachbarn
+  // "durch" diese Station berechnen und an der nächstgelegenen Stelle teilen.
+  // So folgt die Linie der echten Fährverbindung.
+  if (isLand(prev) && isLand(to)) {
+    const through = await fetchDirections(coord(prev), coord(to));
+    if (through.kind === "ok") {
+      const split = splitRouteAt(through.parts, [from.latitude, from.longitude]);
+      if (split && split.distanceM <= THROUGH_MAX_DISTANCE_M) {
+        return {
+          kind: "ok",
+          parts: [
+            ...(split.distanceM > 30
+              ? [waterLink([from.latitude, from.longitude], split.at)]
+              : []),
+            ...split.after,
+          ],
+          distanceM: null,
+        };
+      }
+    }
+  }
+  if (isLand(from) && isLand(next)) {
+    const through = await fetchDirections(coord(from), coord(next));
+    if (through.kind === "ok") {
+      const split = splitRouteAt(through.parts, [to.latitude, to.longitude]);
+      if (split && split.distanceM <= THROUGH_MAX_DISTANCE_M) {
+        return {
+          kind: "ok",
+          parts: [
+            ...split.before,
+            ...(split.distanceM > 30
+              ? [waterLink(split.at, [to.latitude, to.longitude])]
+              : []),
+          ],
+          distanceM: null,
+        };
+      }
+    }
+  }
+
+  // Keine Autoroute: bis zur Küste fahren, dann übers Wasser
   return coastRoute(from, to, fromOffshore, toOffshore);
+}
+
+function coord(s: Station) {
+  return [s.longitude, s.latitude];
+}
+
+// gestrichelte Verbindung zwischen Route und Station im Wasser
+function waterLink(a: LatLng, b: LatLng): RoutePart {
+  return { mode: "ferry", coords: [roundLatLng(a), roundLatLng(b)] };
 }
 
 // Auto bis zur Küste, gestrichelt übers Wasser, ab der anderen Küste wieder
 // Auto. Die Küsten werden auf der Luftlinie gesucht: Stichproben, die an
-// keiner Straße liegen, gelten als Wasser.
+// keiner Straße liegen, gelten als Wasser (siehe findCoasts).
 async function coastRoute(
   from: Station,
   to: Station,
@@ -272,21 +339,19 @@ async function coastRoute(
   const tail: RoutePart[] = [];
   let distanceM = 0;
 
-  if (!fromOffshore && coasts.fromIndex >= 0) {
-    const road = await fetchDirections(
-      [from.longitude, from.latitude],
-      snapped[coasts.fromIndex]!,
-    );
-    if (road.kind === "ok") {
-      head.push(...road.parts);
-      distanceM += road.distanceM ?? 0;
+  if (!fromOffshore) {
+    // Küste möglichst nah an der Überfahrt, die per Auto erreichbar ist
+    for (const index of coasts.fromCandidates.slice(0, MAX_COAST_TRIES)) {
+      const road = await fetchDirections(coord(from), snapped[index]!);
+      if (road.kind === "ok") {
+        head.push(...road.parts);
+        distanceM += road.distanceM ?? 0;
+        break;
+      }
     }
   }
   if (!toOffshore && coasts.toIndex >= 0) {
-    const road = await fetchDirections(snapped[coasts.toIndex]!, [
-      to.longitude,
-      to.latitude,
-    ]);
+    const road = await fetchDirections(snapped[coasts.toIndex]!, coord(to));
     if (road.kind === "ok") {
       tail.push(...road.parts);
       distanceM += road.distanceM ?? 0;
@@ -294,13 +359,15 @@ async function coastRoute(
   }
 
   const waterStart: LatLng =
-    head.length > 0 ? head[head.length - 1].coords.at(-1)! : roundLatLng([from.latitude, from.longitude]);
+    head.length > 0
+      ? head[head.length - 1].coords.at(-1)!
+      : [from.latitude, from.longitude];
   const waterEnd: LatLng =
-    tail.length > 0 ? tail[0].coords[0] : roundLatLng([to.latitude, to.longitude]);
+    tail.length > 0 ? tail[0].coords[0] : [to.latitude, to.longitude];
 
   return {
     kind: "ok",
-    parts: [...head, { mode: "ferry", coords: [waterStart, waterEnd] }, ...tail],
+    parts: [...head, waterLink(waterStart, waterEnd), ...tail],
     distanceM: distanceM > 0 ? distanceM : null,
   };
 }
@@ -371,7 +438,7 @@ async function fetchDirections(
   const res = await orsPost(DIRECTIONS_URL, {
     coordinates: [start, end],
     radiuses: [STATION_SNAP_RADIUS_M, STATION_SNAP_RADIUS_M],
-    extra_info: ["waytype"],
+    extra_info: ["waytype", "waycategory"],
     instructions: false,
   });
   if (!res) return { kind: "error" };
@@ -393,9 +460,16 @@ async function fetchDirections(
     return { kind: "no-route" };
   }
 
+  // Schlüssel je nach Version "waytypes"/"waytype" bzw. "waycategory"
+  const extras = feature.properties?.extras ?? {};
+  const extra = (prefix: string) =>
+    Object.entries(extras).find(([key]) => key.startsWith(prefix))?.[1] as
+      | { values?: number[][] }
+      | undefined;
   const parts = buildParts(
     coordinates,
-    feature.properties?.extras?.waytypes?.values,
+    extra("waytype")?.values,
+    extra("waycategor")?.values,
   );
   if (parts.length === 0) return { kind: "no-route" };
   return {

@@ -21,6 +21,8 @@ export type StoredRoute = {
 
 // OpenRouteService "waytype" 9 = Fähre
 const ORS_WAYTYPE_FERRY = 9;
+// OpenRouteService "waycategory": Bit 8 = Fähre
+const ORS_WAYCATEGORY_FERRY = 8;
 
 // ~10 m: genug Detail für die Karte, aber deutlich weniger Punkte
 const SIMPLIFY_TOLERANCE_DEG = 0.0001;
@@ -46,27 +48,35 @@ export function routeMatches(
 }
 
 // Teilt die Antwort von OpenRouteService in Straßen- und Fährstücke.
-// coordinates: GeoJSON [lng, lat]; waytypes: [[vonIndex, bisIndex, typ], ...]
+// coordinates: GeoJSON [lng, lat]; waytypes/waycategories: Extra-Infos als
+// [[vonIndex, bisIndex, wert], ...]. Fähre = waytype 9 oder Bit 8 in
+// waycategory (Fähren haben je nach OSM-Daten nicht immer waytype 9).
 export function buildParts(
   coordinates: number[][],
   waytypes: number[][] | undefined,
+  waycategories?: number[][] | undefined,
 ): RoutePart[] {
   const points: LatLng[] = coordinates.map(([lng, lat]) => [lat, lng]);
   if (points.length < 2) return [];
 
-  const ranges: { mode: RouteMode; from: number; to: number }[] = [];
-  for (const [from, to, type] of waytypes ?? []) {
-    const mode: RouteMode = type === ORS_WAYTYPE_FERRY ? "ferry" : "road";
-    const last = ranges[ranges.length - 1];
-    if (last && last.mode === mode && last.to === from) {
-      last.to = to;
-    } else {
-      ranges.push({ mode, from, to });
+  // ferry[i] gilt für die Strecke von Punkt i nach Punkt i + 1
+  const ferry = new Array<boolean>(points.length - 1).fill(false);
+  const mark = (values: number[][] | undefined, isFerry: (v: number) => boolean) => {
+    for (const [from, to, value] of values ?? []) {
+      if (!isFerry(value)) continue;
+      for (let i = from; i < to && i < ferry.length; i++) ferry[i] = true;
     }
-  }
-  if (ranges.length === 0) {
-    ranges.push({ mode: "road", from: 0, to: points.length - 1 });
-  }
+  };
+  mark(waytypes, (v) => v === ORS_WAYTYPE_FERRY);
+  mark(waycategories, (v) => (v & ORS_WAYCATEGORY_FERRY) !== 0);
+
+  const ranges: { mode: RouteMode; from: number; to: number }[] = [];
+  ferry.forEach((isFerry, i) => {
+    const mode: RouteMode = isFerry ? "ferry" : "road";
+    const last = ranges[ranges.length - 1];
+    if (last && last.mode === mode) last.to = i + 1;
+    else ranges.push({ mode, from: i, to: i + 1 });
+  });
 
   return ranges
     .map(({ mode, from, to }) => ({
@@ -149,18 +159,69 @@ export function samplesBetween(from: Station, to: Station, count: number) {
   return points;
 }
 
-// land[i] = Stichprobe i liegt an einer Straße. Gesucht: die letzte Straße
-// vor dem ersten Wasser (von der Startseite aus) und die erste Straße nach dem
-// letzten Wasser (Zielseite). -1 = keine Straße auf dieser Seite, d. h. die
-// Station selbst liegt schon am bzw. im Wasser. null = kein Wasser gefunden.
+// land[i] = Stichprobe i (auf der Luftlinie von der Start- zur Zielstation)
+// liegt an einer Straße. Gesucht sind Küstenpunkte für die Überfahrt:
+// - toIndex: erste Straße nach dem letzten Wasser (Küste auf der Zielseite),
+//   -1 wenn die Zielstation selbst am Wasser liegt
+// - fromCandidates: letzte Straße vor einem Wasserstück, beginnend mit dem
+//   Wasserstück direkt vor der Zielküste. So wird z. B. eine Bucht direkt
+//   hinter der Startstation nicht schon für die Überfahrt gehalten; die
+//   Autoroute fährt außen herum. Ist ein Kandidat nicht per Auto erreichbar
+//   (andere Insel), wird der nächste probiert.
+// null = kein Wasser gefunden.
 export function findCoasts(
   land: boolean[],
-): { fromIndex: number; toIndex: number } | null {
-  const firstWater = land.indexOf(false);
-  if (firstWater === -1) return null;
+): { fromCandidates: number[]; toIndex: number } | null {
   const lastWater = land.lastIndexOf(false);
+  if (lastWater === -1) return null;
+
+  const fromCandidates: number[] = [];
+  for (let i = lastWater; i >= 0; i--) {
+    // Beginn eines Wasserstücks: davor liegt Land
+    if (!land[i] && i > 0 && land[i - 1]) fromCandidates.push(i - 1);
+  }
+
   return {
-    fromIndex: firstWater - 1,
+    fromCandidates,
     toIndex: lastWater + 1 < land.length ? lastWater + 1 : -1,
   };
+}
+
+// Kürzester Abstand (Meter, Näherung) eines Punktes zu einer Route und die
+// Stelle, an der die Route dort geteilt wird.
+export function splitRouteAt(
+  parts: RoutePart[],
+  point: LatLng,
+): { before: RoutePart[]; after: RoutePart[]; at: LatLng; distanceM: number } | null {
+  let best: { p: number; i: number; q: LatLng; d: number } | null = null;
+  parts.forEach((part, p) => {
+    for (let i = 0; i < part.coords.length - 1; i++) {
+      const { q, d } = projectMeters(point, part.coords[i], part.coords[i + 1]);
+      if (!best || d < best.d) best = { p, i, q, d };
+    }
+  });
+  if (!best) return null;
+  const { p, i, q, d } = best as { p: number; i: number; q: LatLng; d: number };
+  const at = roundLatLng(q);
+  const part = parts[p];
+  const before: RoutePart[] = [
+    ...parts.slice(0, p),
+    { mode: part.mode, coords: [...part.coords.slice(0, i + 1), at] },
+  ].filter((x) => x.coords.length >= 2);
+  const after: RoutePart[] = [
+    { mode: part.mode, coords: [at, ...part.coords.slice(i + 1)] },
+    ...parts.slice(p + 1),
+  ].filter((x) => x.coords.length >= 2);
+  return { before, after, at, distanceM: d };
+}
+
+function projectMeters(p: LatLng, a: LatLng, b: LatLng): { q: LatLng; d: number } {
+  const k = Math.cos((p[0] * Math.PI) / 180);
+  const ax = a[1] * k, ay = a[0], bx = b[1] * k, by = b[0], px = p[1] * k, py = p[0];
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+  const qx = ax + t * dx, qy = ay + t * dy;
+  const d = Math.hypot(px - qx, py - qy) * 111_320;
+  return { q: [qy, qx / k], d };
 }
