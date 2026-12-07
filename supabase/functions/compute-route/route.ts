@@ -71,7 +71,7 @@ export function buildParts(
   return ranges
     .map(({ mode, from, to }) => ({
       mode,
-      coords: simplify(points.slice(from, to + 1)).map(round),
+      coords: simplify(points.slice(from, to + 1)).map(roundLatLng),
     }))
     .filter((part) => part.coords.length >= 2);
 }
@@ -81,14 +81,14 @@ export function directPart(from: Station, to: Station): RoutePart[] {
     {
       mode: "direct",
       coords: [
-        round([from.latitude, from.longitude]),
-        round([to.latitude, to.longitude]),
+        roundLatLng([from.latitude, from.longitude]),
+        roundLatLng([to.latitude, to.longitude]),
       ],
     },
   ];
 }
 
-function round([lat, lng]: LatLng): LatLng {
+export function roundLatLng([lat, lng]: LatLng): LatLng {
   return [Math.round(lat * 1e5) / 1e5, Math.round(lng * 1e5) / 1e5];
 }
 
@@ -133,4 +133,34 @@ function segmentDistance(p: LatLng, a: LatLng, b: LatLng) {
     Math.min(1, ((p[1] - a[1]) * dx + (p[0] - a[0]) * dy) / (dx * dx + dy * dy)),
   );
   return Math.hypot(p[1] - (a[1] + t * dx), p[0] - (a[0] + t * dy));
+}
+
+// Punkte gleichmäßig auf der Luftlinie zwischen zwei Stationen (ohne die
+// Stationen selbst), als [lng, lat] für OpenRouteService.
+export function samplesBetween(from: Station, to: Station, count: number) {
+  const points: number[][] = [];
+  for (let i = 1; i <= count; i++) {
+    const t = i / (count + 1);
+    points.push([
+      from.longitude + (to.longitude - from.longitude) * t,
+      from.latitude + (to.latitude - from.latitude) * t,
+    ]);
+  }
+  return points;
+}
+
+// land[i] = Stichprobe i liegt an einer Straße. Gesucht: die letzte Straße
+// vor dem ersten Wasser (von der Startseite aus) und die erste Straße nach dem
+// letzten Wasser (Zielseite). -1 = keine Straße auf dieser Seite, d. h. die
+// Station selbst liegt schon am bzw. im Wasser. null = kein Wasser gefunden.
+export function findCoasts(
+  land: boolean[],
+): { fromIndex: number; toIndex: number } | null {
+  const firstWater = land.indexOf(false);
+  if (firstWater === -1) return null;
+  const lastWater = land.lastIndexOf(false);
+  return {
+    fromIndex: firstWater - 1,
+    toIndex: lastWater + 1 < land.length ? lastWater + 1 : -1,
+  };
 }

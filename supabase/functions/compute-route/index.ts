@@ -2,7 +2,11 @@ import { createClient } from "@supabase/supabase-js";
 import {
   buildParts,
   directPart,
+  findCoasts,
+  type LatLng,
   pairKey,
+  roundLatLng,
+  samplesBetween,
   routeMatches,
   type RoutePart,
   type Station,
@@ -21,14 +25,20 @@ import {
 
 const APP_URL = Deno.env.get("APP_URL") ?? "https://koala-kiwi-coconut.de";
 const ORS_API_KEY = Deno.env.get("ORS_API_KEY") ?? "";
-const ORS_URL =
-  "https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson";
+const ORS_BASE = "https://api.heigit.org/openrouteservice/v2";
+const DIRECTIONS_URL = `${ORS_BASE}/directions/driving-car/geojson`;
+const SNAP_URL = `${ORS_BASE}/snap/driving-car/json`;
 
-const MAX_PER_CALL = 15;
+// Pro Abschnitt bis zu 4 Anfragen (Snap + Route, bei Wasser Snap + 2 Routen)
+const MAX_PER_CALL = 8;
 // OpenRouteService erlaubt im Gratis-Plan rund 40 Routen pro Minute
 const ORS_SPACING_MS = 1600;
-// Stationen dürfen so weit (Meter) von der nächsten Straße entfernt liegen
-const SNAP_RADIUS_M = 5000;
+// Liegt eine Station weiter (Meter) von der nächsten Straße entfernt, gilt
+// sie als "im Wasser" (bzw. abseits jeder Straße)
+const STATION_SNAP_RADIUS_M = 2000;
+// Suche nach den Küsten auf der Luftlinie: Zahl der Stichproben und Umkreis
+const COAST_SAMPLES = 60;
+const SAMPLE_SNAP_RADIUS_M = 1000;
 // Sicherheitsnetz wie in der App (MAX_ENTRIES_PER_COUNTRY)
 const MAX_ENTRIES = 500;
 
@@ -146,42 +156,56 @@ Deno.serve(async (req) => {
   }
 
   // --- Fehlende Abschnitte berechnen ---
+  const legs = missing.slice(0, MAX_PER_CALL);
   let computed = 0;
   let failed = 0;
   let rateLimited = false;
 
-  for (const [from, to] of missing.slice(0, MAX_PER_CALL)) {
-    if (computed + failed > 0) await sleep(ORS_SPACING_MS);
-
-    const result = await fetchRoute(from, to);
-    if (result.kind === "rate-limited") {
-      rateLimited = true;
-      break;
+  try {
+    // Stationen ohne Straße in der Nähe (z. B. Foto auf der Fähre mitten im
+    // Wasser) bekommen keine Autoroute bis zum Marker
+    const involved = new Map<string, Station>();
+    for (const [a, b] of legs) {
+      involved.set(String(a.id), a);
+      involved.set(String(b.id), b);
     }
-    if (result.kind === "error") {
-      failed++;
-      continue;
-    }
+    const offshore = await findOffshoreStations([...involved.values()]);
 
-    const { error } = await supabaseAdmin.from("entry_routes").upsert({
-      from_entry_id: from.id,
-      to_entry_id: to.id,
-      section,
-      from_lat: from.latitude,
-      from_lng: from.longitude,
-      to_lat: to.latitude,
-      to_lng: to.longitude,
-      parts: result.parts,
-      distance_m: result.distanceM,
-      computed_at: new Date().toISOString(),
-    });
+    for (const [from, to] of legs) {
+      const result = await computeLeg(
+        from,
+        to,
+        offshore.has(String(from.id)),
+        offshore.has(String(to.id)),
+      );
+      if (result.kind !== "ok") {
+        failed++;
+        continue;
+      }
 
-    if (error) {
-      console.error("Abschnitt konnte nicht gespeichert werden:", error);
-      failed++;
-    } else {
-      computed++;
+      const { error } = await supabaseAdmin.from("entry_routes").upsert({
+        from_entry_id: from.id,
+        to_entry_id: to.id,
+        section,
+        from_lat: from.latitude,
+        from_lng: from.longitude,
+        to_lat: to.latitude,
+        to_lng: to.longitude,
+        parts: result.parts,
+        distance_m: result.distanceM,
+        computed_at: new Date().toISOString(),
+      });
+
+      if (error) {
+        console.error("Abschnitt konnte nicht gespeichert werden:", error);
+        failed++;
+      } else {
+        computed++;
+      }
     }
+  } catch (err) {
+    if (!(err instanceof RateLimitedError)) throw err;
+    rateLimited = true;
   }
 
   return json(
@@ -197,15 +221,124 @@ Deno.serve(async (req) => {
   );
 });
 
-type RouteResult =
+/* ------------------------------------------------------------------------
+   Berechnung eines Abschnitts
+   ------------------------------------------------------------------------ */
+
+type LegResult =
   | { kind: "ok"; parts: RoutePart[]; distanceM: number | null }
-  | { kind: "rate-limited" }
   | { kind: "error" };
 
-async function fetchRoute(from: Station, to: Station): Promise<RouteResult> {
+async function computeLeg(
+  from: Station,
+  to: Station,
+  fromOffshore: boolean,
+  toOffshore: boolean,
+): Promise<LegResult> {
+  if (!fromOffshore && !toOffshore) {
+    const direct = await fetchDirections(
+      [from.longitude, from.latitude],
+      [to.longitude, to.latitude],
+    );
+    // Normalfall: Autoroute (inkl. Fähren, die in OpenStreetMap für Autos
+    // eingetragen sind)
+    if (direct.kind === "ok") return direct;
+    if (direct.kind === "error") return direct;
+  }
+  // Keine durchgehende Autoroute: bis zur Küste fahren, dann übers Wasser
+  return coastRoute(from, to, fromOffshore, toOffshore);
+}
+
+// Auto bis zur Küste, gestrichelt übers Wasser, ab der anderen Küste wieder
+// Auto. Die Küsten werden auf der Luftlinie gesucht: Stichproben, die an
+// keiner Straße liegen, gelten als Wasser.
+async function coastRoute(
+  from: Station,
+  to: Station,
+  fromOffshore: boolean,
+  toOffshore: boolean,
+): Promise<LegResult> {
+  const samples = samplesBetween(from, to, COAST_SAMPLES);
+  const snapped = await snapLocations(samples, SAMPLE_SNAP_RADIUS_M);
+  if (!snapped) return { kind: "error" };
+
+  const coasts = findCoasts(snapped.map((s) => s !== null));
+  if (!coasts) {
+    // Kein Wasser dazwischen, trotzdem keine Route: Luftlinie
+    return { kind: "ok", parts: directPart(from, to), distanceM: null };
+  }
+
+  const head: RoutePart[] = [];
+  const tail: RoutePart[] = [];
+  let distanceM = 0;
+
+  if (!fromOffshore && coasts.fromIndex >= 0) {
+    const road = await fetchDirections(
+      [from.longitude, from.latitude],
+      snapped[coasts.fromIndex]!,
+    );
+    if (road.kind === "ok") {
+      head.push(...road.parts);
+      distanceM += road.distanceM ?? 0;
+    }
+  }
+  if (!toOffshore && coasts.toIndex >= 0) {
+    const road = await fetchDirections(snapped[coasts.toIndex]!, [
+      to.longitude,
+      to.latitude,
+    ]);
+    if (road.kind === "ok") {
+      tail.push(...road.parts);
+      distanceM += road.distanceM ?? 0;
+    }
+  }
+
+  const waterStart: LatLng =
+    head.length > 0 ? head[head.length - 1].coords.at(-1)! : roundLatLng([from.latitude, from.longitude]);
+  const waterEnd: LatLng =
+    tail.length > 0 ? tail[0].coords[0] : roundLatLng([to.latitude, to.longitude]);
+
+  return {
+    kind: "ok",
+    parts: [...head, { mode: "ferry", coords: [waterStart, waterEnd] }, ...tail],
+    distanceM: distanceM > 0 ? distanceM : null,
+  };
+}
+
+// Stationen, die weiter als STATION_SNAP_RADIUS_M von einer Straße entfernt
+// liegen. Bei einem Fehler wird angenommen, dass alle an Land liegen.
+async function findOffshoreStations(stations: Station[]): Promise<Set<string>> {
+  const offshore = new Set<string>();
+  if (stations.length === 0) return offshore;
+  const snapped = await snapLocations(
+    stations.map((s) => [s.longitude, s.latitude]),
+    STATION_SNAP_RADIUS_M,
+  );
+  if (!snapped) return offshore;
+  stations.forEach((s, i) => {
+    if (snapped[i] === null) offshore.add(String(s.id));
+  });
+  return offshore;
+}
+
+/* ------------------------------------------------------------------------
+   OpenRouteService
+   ------------------------------------------------------------------------ */
+
+class RateLimitedError extends Error {}
+
+let lastOrsCall = 0;
+
+// Alle Aufrufe mit Abstand, damit das Minutenlimit nicht greift.
+// Wirft RateLimitedError, wenn OpenRouteService trotzdem bremst.
+async function orsPost(url: string, body: unknown) {
+  const wait = lastOrsCall + ORS_SPACING_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastOrsCall = Date.now();
+
   let response: Response;
   try {
-    response = await fetch(ORS_URL, {
+    response = await fetch(url, {
       method: "POST",
       headers: {
         // OpenRouteService erwartet den Key ohne "Bearer"
@@ -213,51 +346,80 @@ async function fetchRoute(from: Station, to: Station): Promise<RouteResult> {
         "Content-Type": "application/json",
         Accept: "application/geo+json, application/json",
       },
-      body: JSON.stringify({
-        coordinates: [
-          [from.longitude, from.latitude],
-          [to.longitude, to.latitude],
-        ],
-        radiuses: [SNAP_RADIUS_M, SNAP_RADIUS_M],
-        extra_info: ["waytype"],
-        instructions: false,
-      }),
+      body: JSON.stringify(body),
     });
   } catch (err) {
     console.error("OpenRouteService nicht erreichbar:", err);
-    return { kind: "error" };
+    return null;
   }
 
-  if (response.status === 429) return { kind: "rate-limited" };
+  if (response.status === 429) throw new RateLimitedError();
+  // deno-lint-ignore no-explicit-any
+  const data: any = await response.json().catch(() => null);
+  return { ok: response.ok, status: response.status, data };
+}
 
-  const body = await response.json().catch(() => null);
+type DirectionsResult =
+  | { kind: "ok"; parts: RoutePart[]; distanceM: number | null }
+  | { kind: "no-route" }
+  | { kind: "error" };
 
-  if (!response.ok) {
-    const code = body?.error?.code;
-    // 2004: Route zu lang, 2009: keine Route (z. B. Insel ohne Fähre),
-    // 2010: kein Straßenpunkt in der Nähe -> dauerhaft Luftlinie
+async function fetchDirections(
+  start: number[],
+  end: number[],
+): Promise<DirectionsResult> {
+  const res = await orsPost(DIRECTIONS_URL, {
+    coordinates: [start, end],
+    radiuses: [STATION_SNAP_RADIUS_M, STATION_SNAP_RADIUS_M],
+    extra_info: ["waytype"],
+    instructions: false,
+  });
+  if (!res) return { kind: "error" };
+
+  if (!res.ok) {
+    const code = res.data?.error?.code;
+    // 2004: Route zu lang, 2009: keine Route (z. B. Insel ohne Autofähre),
+    // 2010: kein Straßenpunkt in der Nähe
     if (code === 2004 || code === 2009 || code === 2010) {
-      return { kind: "ok", parts: directPart(from, to), distanceM: null };
+      return { kind: "no-route" };
     }
-    console.error("OpenRouteService-Fehler:", response.status, body);
+    console.error("OpenRouteService-Fehler:", res.status, res.data);
     return { kind: "error" };
   }
 
-  const feature = body?.features?.[0];
+  const feature = res.data?.features?.[0];
   const coordinates = feature?.geometry?.coordinates;
   if (!Array.isArray(coordinates) || coordinates.length < 2) {
-    return { kind: "ok", parts: directPart(from, to), distanceM: null };
+    return { kind: "no-route" };
   }
 
   const parts = buildParts(
     coordinates,
     feature.properties?.extras?.waytypes?.values,
   );
+  if (parts.length === 0) return { kind: "no-route" };
   return {
     kind: "ok",
-    parts: parts.length > 0 ? parts : directPart(from, to),
+    parts,
     distanceM: feature.properties?.summary?.distance ?? null,
   };
+}
+
+// Nächster Straßenpunkt je Ort ([lng, lat]) oder null, wenn im Umkreis keine
+// Straße liegt. null als Ganzes bei einem Fehler.
+async function snapLocations(
+  locations: number[][],
+  radius: number,
+): Promise<(number[] | null)[] | null> {
+  const res = await orsPost(SNAP_URL, { locations, radius });
+  if (!res || !res.ok || !Array.isArray(res.data?.locations)) {
+    if (res) console.error("OpenRouteService-Snap-Fehler:", res.status, res.data);
+    return null;
+  }
+  // deno-lint-ignore no-explicit-any
+  return res.data.locations.map((l: any) =>
+    l && Array.isArray(l.location) ? l.location : null
+  );
 }
 
 function sleep(ms: number) {
