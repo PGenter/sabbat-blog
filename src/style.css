@@ -587,6 +587,17 @@ path.leaflet-interactive:nth-child(2) {
   gap: 1rem;
 }
 
+/* Marker bearbeiten: Titel und Beschreibung in beiden Sprachen */
+.edit-cd:has(.lang-fields) {
+  width: min(92vw, 680px);
+  max-height: 92dvh;
+  overflow-y: auto;
+}
+
+.edit-container .translate-row {
+  margin: 0;
+}
+
 .delete-btn {
   background-color: #dc3545 !important;
   color: white !important;
@@ -1206,5 +1217,57 @@ path.leaflet-interactive:nth-child(2) {
 
   .notify-prompt.is-visible {
     transform: translate(-50%, 0);
+  }
+}
+
+/* Knopf "Übersetzen" unter den Sprachfeldern (Nebenaktion: weiß mit Rand) */
+.translate-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0.75rem 0 0.25rem;
+}
+
+.translate-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0.55em 1.2em;
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--gallery-text);
+  background: var(--gallery-surface);
+  border: 1px solid var(--gallery-border);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.translate-btn:hover:not(:disabled) {
+  background: var(--gallery-background);
+}
+
+.translate-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.translate-btn:focus-visible {
+  outline: 2px solid var(--gallery-text);
+  outline-offset: 2px;
+}
+
+/* Kurzes Aufleuchten der frisch übersetzten Felder */
+.field-translated {
+  animation: field-translated 1.6s ease;
+}
+
+@keyframes field-translated {
+  0%,
+  40% {
+    background-color: color-mix(in srgb, var(--gallery-accent) 45%, #fff);
+  }
+  100% {
+    background-color: inherit;
   }
 }

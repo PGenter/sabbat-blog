@@ -7,6 +7,7 @@ import { handleError } from "../lib/errorHandler";
 import { setBackgroundBlocked } from "../lib/modal.ts";
 import { t } from "../lib/i18n.ts";
 import { notifyEntryPublished } from "../lib/notifications.ts";
+import { setupTranslateButton } from "../lib/translate.ts";
 import {
   currentCountry,
   map,
@@ -109,6 +110,18 @@ export async function startUpload() {
   if (langFieldsHint) langFieldsHint.textContent = t("languageFieldGroupHint");
   if (fileLabel) fileLabel.textContent = t("chooseImages");
   if (button) setUploadButtonBusy(button, false);
+
+  const translateButton = document.getElementById(
+    "upload-translate-btn",
+  ) as HTMLButtonElement | null;
+  if (translateButton && titleEl && descriptionEl && titleEsEl && descriptionEsEl) {
+    setupTranslateButton(translateButton, {
+      titleDe: titleEl,
+      descriptionDe: descriptionEl,
+      titleEs: titleEsEl,
+      descriptionEs: descriptionEsEl,
+    });
+  }
 
   button.addEventListener("click", async () => {
     // Nutzer erst beim Klick aus der lokalen Sitzung lesen. Früher lief hier beim

@@ -30,6 +30,7 @@ import { setupNotificationSettings } from "../lib/notification-settings.ts";
 // Slider-Leiste entfernt
 // import { setOnCountryChange, updateCountryLabels } from "../lib/slider";
 import { startUpload } from "./upload.ts";
+import { backfillCommentTranslations } from "../lib/translate.ts";
 import { focusFirstField, setBackgroundBlocked } from "../lib/modal.ts";
 import {
   setLanguage,
@@ -88,6 +89,9 @@ async function init() {
 
   if (role === "superuser" || role === "administrator") {
     showSuperuserButtons();
+    // Noch nicht übersetzte (z. B. ältere) Kommentare still nachübersetzen;
+    // etwas später, damit Karte und Galerie zuerst laden
+    window.setTimeout(() => void backfillCommentTranslations(), 5000);
   } else {
     hideSuperuserButtons();
   }
@@ -211,6 +215,13 @@ function applyTranslations() {
   }
   if (uploadBtn)
     uploadBtn.innerHTML = `<i class="bi bi-cloud-arrow-up"></i> ${t("uploadStart")}`;
+  const translateBtn = document.getElementById(
+    "upload-translate-btn",
+  ) as HTMLButtonElement | null;
+  if (translateBtn && !translateBtn.disabled) {
+    translateBtn.innerHTML = `<i class="bi bi-translate"></i><span>${t("translateFields")}</span>`;
+    translateBtn.title = t("translateFieldsTitle");
+  }
 
   const inviteTitle = invitesection.querySelector(
     ".card-head h2",

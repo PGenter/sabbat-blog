@@ -426,3 +426,10 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/compute-route/deno.json"
 entrypoint = "./functions/compute-route/index.ts"
+
+[functions.translate]
+enabled = true
+# Prüft den Login selbst (Stopps/Nachübersetzung nur Administrator/Superuser)
+verify_jwt = false
+import_map = "./functions/translate/deno.json"
+entrypoint = "./functions/translate/index.ts"

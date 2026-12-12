@@ -7,7 +7,6 @@ import {
   getCurrentLanguage,
   getLanguageCode,
   localizeEntryField,
-  localizedEntryColumn,
   t,
 } from "../lib/i18n.ts";
 import "leaflet.markercluster";
@@ -19,6 +18,7 @@ import {
   isCountryCode,
 } from "./geo";
 import "./gallery.ts";
+import { setupTranslateButton } from "./translate.ts";
 import { focusFirstField, setBackgroundBlocked } from "./modal.ts";
 // Slider-Leiste entfernt
 // import { getCountryIndex, snapTo, updateUnvisitedMarkers } from "./slider.ts";
@@ -991,9 +991,35 @@ async function showEditMenu(entryId: string, currentTitle: string) {
           <h2>${t("editMarker")}</h2>
         </div>
         <div class="modal-container edit-container">
-          <input type="text" id="edit-title" placeholder="${t(
-            "titlePlaceholder",
-          )}" required/>
+          <div class="lang-fields">
+            <div class="lang-field-group">
+              <span class="lang-field-label">
+                <img src="/assets/lang/de-20.png" srcset="/assets/lang/de-40.png 2x" width="20" alt="Deutsch" />
+                Deutsch
+              </span>
+              <input type="text" id="edit-title" class="image-title" placeholder="${t(
+                "titlePlaceholderDe",
+              )}" required/>
+              <textarea id="edit-description" class="image-desc" placeholder="${t(
+                "descriptionPlaceholderDe",
+              )}"></textarea>
+            </div>
+            <div class="lang-field-group">
+              <span class="lang-field-label">
+                <img src="/assets/lang/es-20.png" srcset="/assets/lang/es-40.png 2x" width="20" alt="Español" />
+                Español
+              </span>
+              <input type="text" id="edit-title-es" class="image-title" placeholder="${t(
+                "titlePlaceholderEs",
+              )}" required/>
+              <textarea id="edit-description-es" class="image-desc" placeholder="${t(
+                "descriptionPlaceholderEs",
+              )}"></textarea>
+            </div>
+          </div>
+          <div class="translate-row">
+            <button type="button" class="translate-btn" id="edit-translate-btn"></button>
+          </div>
           <button class="nav-button lg-button" id="save-edit-btn"><i class="bi bi-check"></i>${t(
             "save",
           )}</button>
@@ -1014,6 +1040,18 @@ async function showEditMenu(entryId: string, currentTitle: string) {
   }
 
   const titleInput = document.getElementById("edit-title") as HTMLInputElement;
+  const descriptionInput = document.getElementById(
+    "edit-description",
+  ) as HTMLTextAreaElement;
+  const titleEsInput = document.getElementById(
+    "edit-title-es",
+  ) as HTMLInputElement;
+  const descriptionEsInput = document.getElementById(
+    "edit-description-es",
+  ) as HTMLTextAreaElement;
+  const translateBtn = document.getElementById(
+    "edit-translate-btn",
+  ) as HTMLButtonElement;
   const saveBtn = document.getElementById("save-edit-btn") as HTMLButtonElement;
   const closeBtn = document.getElementById(
     "edit-close-button",
@@ -1025,7 +1063,37 @@ async function showEditMenu(entryId: string, currentTitle: string) {
     "move-entry-btn",
   ) as HTMLButtonElement;
 
-  titleInput.value = currentTitle;
+  // Erst den angezeigten Titel einsetzen, dann alle Texte beider Sprachen
+  // aus der Datenbank laden
+  titleInput.value = "";
+  descriptionInput.value = "";
+  titleEsInput.value = "";
+  descriptionEsInput.value = "";
+  (getCurrentLanguage() === "spanish" ? titleEsInput : titleInput).value =
+    currentTitle;
+  setupTranslateButton(translateBtn, {
+    titleDe: titleInput,
+    descriptionDe: descriptionInput,
+    titleEs: titleEsInput,
+    descriptionEs: descriptionEsInput,
+  });
+  saveBtn.disabled = true;
+  void supabase
+    .from("entries")
+    .select("title, description, title_es, description_es")
+    .eq("id", entryId)
+    .single()
+    .then(({ data, error }) => {
+      saveBtn.disabled = false;
+      if (error || !data) {
+        console.error("Error loading entry texts:", error);
+        return;
+      }
+      titleInput.value = data.title ?? "";
+      descriptionInput.value = data.description ?? "";
+      titleEsInput.value = data.title_es ?? "";
+      descriptionEsInput.value = data.description_es ?? "";
+    });
 
   // Show modal
   editModal.style.visibility = "visible";
@@ -1045,11 +1113,24 @@ async function showEditMenu(entryId: string, currentTitle: string) {
 
   saveBtn.onclick = async () => {
     const newTitle = titleInput.value.trim();
-    if (!newTitle) return;
+    const newTitleEs = titleEsInput.value.trim();
+    if (!newTitle) {
+      alert(t("pleaseProvideTitle"));
+      return;
+    }
+    if (!newTitleEs) {
+      alert(t("pleaseProvideTitleEs"));
+      return;
+    }
 
     const { error } = await supabase
       .from("entries")
-      .update({ [localizedEntryColumn("title")]: newTitle })
+      .update({
+        title: newTitle,
+        description: descriptionInput.value.trim(),
+        title_es: newTitleEs,
+        description_es: descriptionEsInput.value.trim(),
+      })
       .eq("id", entryId);
 
     console.log("Update result:", error);

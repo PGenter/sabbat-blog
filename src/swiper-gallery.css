@@ -1359,3 +1359,36 @@ to take effect, as the specificity is the same */
     border-radius: 0;
   }
 }
+/* Hinweis bei automatisch übersetzten Kommentaren */
+.comment-translation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: #7a7a72;
+}
+
+.comment-translation .bi {
+  font-size: 12px;
+}
+
+.comment-translation-toggle {
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--gallery-text, #111);
+  background: none;
+  border: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.comment-translation-toggle:focus-visible {
+  outline: 2px solid var(--gallery-text, #111);
+  outline-offset: 2px;
+  border-radius: 4px;
+}

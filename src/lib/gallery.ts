@@ -13,6 +13,10 @@ import {
   refreshNewCommentCounts,
 } from "./map";
 import { getUser, supabase } from "./supabase";
+import {
+  forgetCommentTranslation,
+  requestCommentTranslations,
+} from "./translate";
 import type { User } from "@supabase/supabase-js";
 import Swiper from "swiper";
 import { Navigation, Pagination, Thumbs, Zoom } from "swiper/modules";
@@ -46,6 +50,9 @@ type GalleryComment = {
   author_name?: string | null;
   author_email?: string | null;
   created_at: string;
+  // Automatische Übersetzung (supabase/snippets/comment-translations.sql)
+  content_lang?: string | null;
+  content_translated?: string | null;
 };
 
 type GalleryUser = Awaited<ReturnType<typeof getUser>>;
@@ -371,8 +378,12 @@ function getActivePhotoIdFromGallery() {
    Nachgeladen wird nur noch nach eigenen Änderungen (neu, gelöscht).
    ========================================================================== */
 
-const COMMENT_COLUMNS =
+const COMMENT_COLUMNS_BASE =
   "id, photo_id, content, user_id, author_name, author_email, created_at";
+const COMMENT_COLUMNS = `${COMMENT_COLUMNS_BASE}, content_lang, content_translated`;
+// Fehlen die Übersetzungsspalten noch (SQL-Snippet nicht ausgeführt), wird
+// ohne sie geladen, damit die Kommentare trotzdem funktionieren
+let translationColumnsAvailable = true;
 // Obergrenze für IDs in einem .in()-Filter (die Liste landet in der URL)
 const IN_FILTER_CHUNK_SIZE = 100;
 
@@ -396,16 +407,36 @@ function chunk<T>(items: T[], size: number) {
   return chunks;
 }
 
-async function fetchCommentsWithReactions(photoIds: string[]) {
-  const commentResults = await Promise.all(
+function queryComments(photoIds: string[]) {
+  const columns = translationColumnsAvailable
+    ? COMMENT_COLUMNS
+    : COMMENT_COLUMNS_BASE;
+  return Promise.all(
     chunk(photoIds, IN_FILTER_CHUNK_SIZE).map((ids) =>
       supabase
         .from("comments")
-        .select(COMMENT_COLUMNS)
+        .select(columns)
         .in("photo_id", ids)
         .order("created_at", { ascending: false }),
     ),
   );
+}
+
+async function fetchCommentsWithReactions(photoIds: string[]) {
+  let commentResults = await queryComments(photoIds);
+
+  const missingColumn = commentResults.find(
+    (result) =>
+      result.error?.code === "42703" ||
+      /content_(lang|translated)/.test(result.error?.message ?? ""),
+  );
+  if (missingColumn && translationColumnsAvailable) {
+    console.warn(
+      "Übersetzungsspalten fehlen (comment-translations.sql ausführen)",
+    );
+    translationColumnsAvailable = false;
+    commentResults = await queryComments(photoIds);
+  }
 
   const failed = commentResults.find((result) => result.error);
   if (failed) {
@@ -414,7 +445,7 @@ async function fetchCommentsWithReactions(photoIds: string[]) {
   }
 
   const comments = commentResults.flatMap(
-    (result) => (result.data ?? []) as GalleryComment[],
+    (result) => (result.data ?? []) as unknown as GalleryComment[],
   );
   const reactions = await fetchReactionsForComments(
     comments.map((comment) => String(comment.id)),
@@ -459,8 +490,34 @@ function prefetchCommentsForGallery(photoIds: string[], loadId: number) {
       photoComments.set(photoId, comments);
       applyReactions(comments, result.reactions);
     });
+
+    void translateMissingComments(result.comments, loadId);
   })();
   return commentsPrefetch;
+}
+
+// Kommentare ohne Übersetzung (neu, Übersetzung fehlgeschlagen, Altbestand)
+// übersetzen lassen und die betroffenen Fotos danach neu laden
+async function translateMissingComments(
+  comments: GalleryComment[],
+  loadId: number,
+) {
+  if (!translationColumnsAvailable || !activeCommentUser) return;
+  const missing = comments.filter((comment) => !comment.content_lang);
+  if (missing.length === 0) return;
+
+  const translated = await requestCommentTranslations(
+    missing.map((comment) => comment.id),
+  );
+  if (!translated || loadId !== galleryLoadId) return;
+
+  const photoIds = new Set(missing.map((comment) => String(comment.photo_id)));
+  for (const photoId of photoIds) {
+    const loaded = await reloadCommentsForPhoto(photoId);
+    if (loaded && getActivePhotoIdFromGallery() === photoId) {
+      renderComments(photoComments.get(photoId)!);
+    }
+  }
 }
 
 // Lädt die Kommentare eines Fotos neu (z.B. nach Neu/Löschen). Liefert false,
@@ -567,8 +624,13 @@ function renderComments(comments: GalleryComment[]) {
     contentContainer.className = "comment-content";
     const text = document.createElement("div");
     text.className = "comment-text";
-    text.textContent = comment.content;
     contentContainer.appendChild(text);
+    const translationNote = renderCommentText(
+      comment,
+      text,
+      !!currentUser?.id && comment.user_id === currentUser.id,
+    );
+    if (translationNote) contentContainer.appendChild(translationNote);
 
     let editableInput: HTMLInputElement | null = null;
 
@@ -593,6 +655,97 @@ function renderComments(comments: GalleryComment[]) {
     item.appendChild(footer);
     commentsList.appendChild(item);
   });
+}
+
+/* ==========================================================================
+   Übersetzte Kommentare
+   Jeder sieht fremde Kommentare in seiner Sprache; übersetzte sind mit
+   "Automatisch übersetzt · Original anzeigen" gekennzeichnet. Eigene
+   Kommentare erscheinen im Original, mit "Übersetzung anzeigen".
+   ========================================================================== */
+
+// Kommentare, bei denen die Person umgeschaltet hat (bleibt beim Blättern)
+const commentViewToggled = new Set<string>();
+
+function readerLang(): "de" | "es" {
+  return getCurrentLanguage() === "spanish" ? "es" : "de";
+}
+
+// Sprache der gespeicherten Übersetzung (siehe commentTargetLang in der
+// Edge Function): Spanisches wird ins Deutsche übersetzt, alles andere ins
+// Spanische
+function commentTranslationLang(comment: GalleryComment) {
+  return comment.content_lang === "es" ? "de" : "es";
+}
+
+// Setzt den angezeigten Text und liefert ggf. die Zeile mit dem Hinweis und
+// dem Umschalter
+function renderCommentText(
+  comment: GalleryComment,
+  text: HTMLElement,
+  isOwn: boolean,
+): HTMLElement | null {
+  const translation = comment.content_translated?.trim();
+  const reader = readerLang();
+  const canSwitch =
+    !!translation &&
+    !!comment.content_lang &&
+    (isOwn ||
+      (comment.content_lang !== reader &&
+        commentTranslationLang(comment) === reader));
+
+  if (!canSwitch) {
+    text.textContent = comment.content;
+    return null;
+  }
+
+  const id = String(comment.id);
+  const note = document.createElement("div");
+  note.className = "comment-translation";
+
+  const update = () => {
+    // Fremde Kommentare standardmäßig übersetzt, eigene im Original
+    const showTranslation = isOwn
+      ? commentViewToggled.has(id)
+      : !commentViewToggled.has(id);
+    text.textContent = showTranslation ? translation! : comment.content;
+    text.lang = showTranslation
+      ? commentTranslationLang(comment)
+      : (comment.content_lang ?? "");
+    note.replaceChildren();
+
+    const icon = document.createElement("i");
+    icon.className = "bi bi-translate";
+    icon.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = showTranslation
+      ? t("commentTranslated")
+      : t("commentOriginalShown");
+    const dot = document.createElement("span");
+    dot.textContent = "·";
+    dot.setAttribute("aria-hidden", "true");
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "comment-translation-toggle";
+    toggle.textContent = showTranslation
+      ? t("commentShowOriginal")
+      : t("commentShowTranslation");
+    toggle.addEventListener("click", () => {
+      if (commentViewToggled.has(id)) commentViewToggled.delete(id);
+      else commentViewToggled.add(id);
+      update();
+    });
+
+    // Eigener Kommentar im Original: nur der Umschalter, ohne Hinweis
+    if (isOwn && !showTranslation) {
+      note.append(icon, toggle);
+    } else {
+      note.append(icon, label, dot, toggle);
+    }
+  };
+
+  update();
+  return note;
 }
 
 // Bereits in dieser Sitzung als gelesen gespeicherte Kommentare (spart
@@ -1079,11 +1232,24 @@ function renderEditComment(
         return;
       }
 
-      text.textContent = nextValue;
+      const changed = comment.content !== nextValue;
       // Objekt stammt aus dem Zwischenspeicher: beim Zurückblättern bleibt
       // der geänderte Text erhalten
       comment.content = nextValue;
+      if (changed) {
+        // Die Datenbank verwirft die alte Übersetzung (Trigger)
+        comment.content_lang = null;
+        comment.content_translated = null;
+        item.querySelector(".comment-translation")?.remove();
+      }
+      text.textContent = nextValue;
       resetCommentEditingState();
+      if (changed && translationColumnsAvailable) {
+        forgetCommentTranslation(comment.id);
+        void requestCommentTranslations([comment.id]).then((translated) => {
+          if (translated) void refreshCommentsForActivePhoto();
+        });
+      }
       return;
     }
 
@@ -1091,7 +1257,8 @@ function renderEditComment(
     editableInput = document.createElement("input");
     editableInput.className = "comment-edit-input";
     editableInput.type = "text";
-    editableInput.value = text.textContent ?? "";
+    // Bearbeitet wird immer das Original, nicht die Übersetzung
+    editableInput.value = comment.content ?? "";
     contentContainer.insertBefore(editableInput, text);
     text.hidden = true;
     editButton.innerHTML = '<i class="bi bi-check"></i> ' + t("save");
@@ -1488,13 +1655,17 @@ async function renderPhotos(photos: any[], description: string) {
     }
 
     submitCommentButton.disabled = true;
-    const { error } = await supabase.from("comments").insert({
-      photo_id: activePhotoId,
-      user_id: currentUser.id,
-      content: commentText,
-      author_name: getCommentAuthorName(currentUser),
-      author_email: currentUser.email,
-    });
+    const { data: inserted, error } = await supabase
+      .from("comments")
+      .insert({
+        photo_id: activePhotoId,
+        user_id: currentUser.id,
+        content: commentText,
+        author_name: getCommentAuthorName(currentUser),
+        author_email: currentUser.email,
+      })
+      .select("id")
+      .single();
     submitCommentButton.disabled = false;
 
     if (error) {
@@ -1505,6 +1676,14 @@ async function renderPhotos(photos: any[], description: string) {
 
     commentInput.value = "";
     await refreshCommentsForActivePhoto();
+
+    // Übersetzung im Hintergrund speichern (die anderen sehen den Kommentar
+    // dann in ihrer Sprache)
+    if (inserted?.id != null && translationColumnsAvailable) {
+      void requestCommentTranslations([inserted.id]).then((translated) => {
+        if (translated) void refreshCommentsForActivePhoto();
+      });
+    }
   };
 
   commentInput.oninput = () => autoResizeCommentInput(commentInput);
