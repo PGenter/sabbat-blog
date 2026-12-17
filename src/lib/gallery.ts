@@ -17,6 +17,7 @@ import {
   forgetCommentTranslation,
   requestCommentTranslations,
 } from "./translate";
+import { attachPuzzleLongPress, isPuzzleOpen } from "./puzzle";
 import type { User } from "@supabase/supabase-js";
 import Swiper from "swiper";
 import { Navigation, Pagination, Thumbs, Zoom } from "swiper/modules";
@@ -1739,6 +1740,8 @@ async function renderPhotos(photos: any[], description: string) {
     zoomContainer.appendChild(swiperSlideImg);
     swiperSlide.appendChild(zoomContainer);
     swiperSlide.appendChild(createLikeButton(String(photo.id)));
+    // Easteregg: langes Drücken aufs Foto startet ein Puzzle
+    attachPuzzleLongPress(zoomContainer, () => swiperSlideImg);
     swiperSlideImg.addEventListener("load", () => {
       if (isImageFullscreen) updateLikeButtonInsets();
     });
@@ -1912,6 +1915,8 @@ function ensureSwiper() {
     const target = event.target as HTMLElement;
     if (target.closest(".image-delete-button, .photo-like-button")) return;
     if (swiper && swiper.zoom.scale > 1) return;
+    // Loslassen nach dem langen Drücken, das das Puzzle geöffnet hat
+    if (isPuzzleOpen()) return;
     toggleImageFullscreen();
   });
 

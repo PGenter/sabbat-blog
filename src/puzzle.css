@@ -1,0 +1,270 @@
+/* ==========================================================================
+   Foto-Puzzle (Easteregg, siehe src/lib/puzzle.ts)
+   ========================================================================== */
+
+/* Langes Drücken: kein iOS-Bildmenü, keine Textauswahl, leichtes Feedback */
+.my-swiper .swiper-slide img {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.my-swiper .swiper-slide.puzzle-pressing img {
+  transition: transform 650ms ease-in, filter 650ms ease-in;
+  transform: scale(0.97);
+  filter: brightness(0.92);
+}
+
+html.puzzle-open,
+html.puzzle-open body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.puzzle-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--gallery-font);
+  color: var(--gallery-text);
+  background: var(--gallery-background);
+  opacity: 0;
+  transition: opacity 200ms ease;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.puzzle-overlay.is-visible {
+  opacity: 1;
+}
+
+.puzzle-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
+  background: var(--gallery-surface);
+  border-bottom: 1px solid var(--gallery-border);
+}
+
+.puzzle-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.puzzle-title i {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  font-size: 16px;
+  color: var(--gallery-accent-text);
+  background: var(--gallery-accent);
+  border-radius: 999px;
+}
+
+.puzzle-stats {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.puzzle-pill {
+  padding: 4px 10px;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--gallery-background);
+  border: 1px solid var(--gallery-border);
+  border-radius: 999px;
+}
+
+.puzzle-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.puzzle-icon-button {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  font-size: 16px;
+  color: var(--gallery-text);
+  background: var(--gallery-surface);
+  border: 1px solid var(--gallery-border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.puzzle-icon-button:hover {
+  background: var(--gallery-background);
+}
+
+.puzzle-icon-button[aria-pressed="true"] {
+  background: var(--gallery-accent);
+  border-color: var(--gallery-accent);
+}
+
+.puzzle-area {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+}
+
+/* Rahmen, in den die Teile gehören */
+.puzzle-board {
+  position: absolute;
+  background: var(--gallery-surface);
+  border: 1px dashed var(--gallery-track);
+  border-radius: 6px;
+  box-shadow: 0 0 0 6px var(--gallery-surface);
+}
+
+/* blasse Vorlage (Auge-Knopf) */
+.puzzle-ghost {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.puzzle-overlay.show-ghost .puzzle-ghost {
+  opacity: 0.25;
+}
+
+.puzzle-piece {
+  position: absolute;
+  top: 0;
+  left: 0;
+  cursor: grab;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+  will-change: transform;
+}
+
+.puzzle-piece.is-dragging {
+  cursor: grabbing;
+  filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.32));
+}
+
+.puzzle-piece.is-locked {
+  cursor: default;
+  filter: none;
+  transition: transform 120ms ease-out;
+}
+
+/* Gelöst: Fugen ausblenden und das ganze Foto zeigen */
+.puzzle-overlay.is-solved .puzzle-board {
+  border-color: transparent;
+}
+
+.puzzle-overlay.is-solved .puzzle-ghost {
+  opacity: 1;
+  transition-duration: 600ms;
+}
+
+.puzzle-overlay.is-solved .puzzle-piece {
+  opacity: 0;
+  transition: opacity 600ms ease;
+}
+
+/* Fertig-Karte */
+.puzzle-done {
+  box-sizing: border-box;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 100000;
+  width: min(340px, calc(100vw - 32px));
+  padding: 28px 24px 24px;
+  text-align: center;
+  background: var(--gallery-surface);
+  border: 1px solid var(--gallery-border);
+  border-radius: 28px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.18);
+  transform: translate(-50%, -50%);
+  animation: puzzle-pop 260ms cubic-bezier(0.2, 0.9, 0.3, 1.3);
+}
+
+@keyframes puzzle-pop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -45%) scale(0.9);
+  }
+}
+
+.puzzle-done-icon {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 12px;
+  font-size: 26px;
+  background: var(--gallery-accent);
+  border-radius: 999px;
+}
+
+.puzzle-done h2 {
+  margin: 0 0 6px;
+  font-size: 22px;
+}
+
+.puzzle-done p {
+  margin: 0 0 20px;
+  color: var(--gallery-text-muted);
+}
+
+.puzzle-done-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.puzzle-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0.75em 1.5em;
+  font: inherit;
+  font-weight: 700;
+  color: var(--gallery-text);
+  background: var(--gallery-surface);
+  border: 1px solid var(--gallery-border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.puzzle-button:hover {
+  background: var(--gallery-background);
+}
+
+.puzzle-button--primary {
+  color: var(--gallery-accent-text);
+  background: var(--gallery-accent);
+  border-color: var(--gallery-accent);
+}
+
+.puzzle-button--primary:hover {
+  background: color-mix(in srgb, var(--gallery-accent) 85%, #000);
+}
+
+@media (max-width: 420px) {
+  .puzzle-header {
+    gap: 8px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .puzzle-title {
+    font-size: 15px;
+  }
+}
