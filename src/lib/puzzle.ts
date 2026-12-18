@@ -4,8 +4,9 @@
 // wird im Browser per Canvas in Teile mit echter Puzzle-Form (Nasen und
 // Buchten) zerlegt, die per Maus oder Touch (Pointer Events) zurück an ihren
 // Platz gezogen werden. Ein Teil rastet ein, sobald es nah genug an seiner
-// richtigen Position losgelassen wird. Es wird nichts gespeichert, die
-// Datenbank ist nicht beteiligt.
+// richtigen Position losgelassen wird. Passende Nachbarteile verbinden sich
+// auch außerhalb des Bretts zu Gruppen, die dann gemeinsam bewegt werden.
+// Es wird nichts gespeichert, die Datenbank ist nicht beteiligt.
 
 import { t } from "./i18n";
 import "../puzzle.css";
@@ -41,8 +42,16 @@ type Piece = {
   relX: number;
   relY: number;
   locked: boolean;
-  dragPointer: number | null;
-  dragOffset: Point;
+  // Teile, die schon miteinander verbunden sind (inkl. diesem). Alle Teile
+  // einer Gruppe teilen sich dasselbe Array und werden gemeinsam bewegt.
+  group: Piece[];
+};
+
+type Drag = {
+  pointerId: number;
+  group: Piece[];
+  start: Point;
+  startRel: Point[];
 };
 
 type Layout = {
@@ -286,6 +295,7 @@ class PuzzleGame {
   private progress: HTMLSpanElement;
   private timerEl: HTMLSpanElement;
   private pieces: Piece[] = [];
+  private drags = new Map<number, Drag>();
   private pieceByElement = new Map<Element, Piece>();
   private layout!: Layout;
   private zTop = 10;
@@ -478,9 +488,9 @@ class PuzzleGame {
           relX: 0,
           relY: 0,
           locked: false,
-          dragPointer: null,
-          dragOffset: { x: 0, y: 0 },
+          group: [],
         };
+        piece.group.push(piece);
         this.scatterPiece(piece);
         this.bindDrag(piece);
         order.push(piece);
@@ -534,10 +544,10 @@ class PuzzleGame {
     };
   }
 
-  private applyPositions() {
+  private applyPositions(pieces: Piece[] = this.pieces) {
     const { w, h } = this.pieceMetrics();
     const { boardX, boardY, boardW } = this.layout;
-    for (const piece of this.pieces) {
+    for (const piece of pieces) {
       piece.el.style.width = `${w}px`;
       piece.el.style.height = `${h}px`;
       const x = boardX + piece.relX * boardW;
@@ -553,27 +563,33 @@ class PuzzleGame {
     // lose Teile, die nach dem Drehen außerhalb liegen, wieder hereinholen
     const { w, h } = this.pieceMetrics();
     const { boardX, boardY, boardW, areaW, areaH } = this.layout;
-    for (const piece of this.pieces) {
-      if (piece.locked) continue;
-      const x = boardX + piece.relX * boardW;
-      const y = boardY + piece.relY * boardW;
-      const cx = Math.min(Math.max(x, -w * 0.3), areaW - w * 0.7);
-      const cy = Math.min(Math.max(y, -h * 0.3), areaH - h * 0.7);
-      piece.relX = (cx - boardX) / boardW;
-      piece.relY = (cy - boardY) / boardW;
+    // gruppenweise, damit verbundene Teile zusammenbleiben
+    for (const group of new Set(this.pieces.map((p) => p.group))) {
+      if (group[0].locked) continue;
+      let dx = 0;
+      let dy = 0;
+      for (const piece of group) {
+        const x = boardX + piece.relX * boardW;
+        const y = boardY + piece.relY * boardW;
+        dx = Math.max(dx, -w * 0.3 - x);
+        dx = Math.min(dx, areaW - w * 0.7 - x);
+        dy = Math.max(dy, -h * 0.3 - y);
+        dy = Math.min(dy, areaH - h * 0.7 - y);
+      }
+      this.moveGroup(group, dx / boardW, dy / boardW);
     }
     this.applyPositions();
   }
 
   // Ein Zeiger auf der Spielfläche greift das oberste lose Teil, dessen
   // Umriss (nicht nur der rechteckige Canvas mit seinem durchsichtigen Rand)
-  // unter dem Zeiger liegt.
+  // unter dem Zeiger liegt, samt aller damit verbundenen Teile.
   private onAreaPointerDown = (event: PointerEvent) => {
     if (this.finished) return;
     for (const el of document.elementsFromPoint(event.clientX, event.clientY)) {
       if (!(el instanceof HTMLCanvasElement)) continue;
       const piece = this.pieceByElement.get(el);
-      if (!piece || piece.locked || piece.dragPointer !== null) continue;
+      if (!piece || piece.locked || this.isDragged(piece.group)) continue;
       if (!this.hitsPiece(piece, event)) continue;
       event.preventDefault();
       this.startDrag(piece, event);
@@ -581,22 +597,28 @@ class PuzzleGame {
     }
   };
 
+  private isDragged(group: Piece[]) {
+    for (const drag of this.drags.values()) if (drag.group === group) return true;
+    return false;
+  }
+
   private startDrag(piece: Piece, event: PointerEvent) {
-    const el = piece.el;
-    piece.dragPointer = event.pointerId;
     try {
-      el.setPointerCapture(event.pointerId);
+      piece.el.setPointerCapture(event.pointerId);
     } catch {
       // Zeiger schon beendet
     }
-    el.classList.add("is-dragging");
-    el.style.zIndex = String(++this.zTop);
-    const rect = this.area.getBoundingClientRect();
-    const { boardX, boardY, boardW } = this.layout;
-    piece.dragOffset = {
-      x: event.clientX - rect.left - (boardX + piece.relX * boardW),
-      y: event.clientY - rect.top - (boardY + piece.relY * boardW),
-    };
+    const group = piece.group;
+    for (const member of group) {
+      member.el.classList.add("is-dragging");
+      member.el.style.zIndex = String(++this.zTop);
+    }
+    this.drags.set(event.pointerId, {
+      pointerId: event.pointerId,
+      group,
+      start: { x: event.clientX, y: event.clientY },
+      startRel: group.map((p) => ({ x: p.relX, y: p.relY })),
+    });
   }
 
   private bindDrag(piece: Piece) {
@@ -604,21 +626,24 @@ class PuzzleGame {
     this.pieceByElement.set(el, piece);
 
     el.addEventListener("pointermove", (event) => {
-      if (event.pointerId !== piece.dragPointer) return;
-      const rect = this.area.getBoundingClientRect();
-      const { boardX, boardY, boardW } = this.layout;
-      const x = event.clientX - rect.left - piece.dragOffset.x;
-      const y = event.clientY - rect.top - piece.dragOffset.y;
-      piece.relX = (x - boardX) / boardW;
-      piece.relY = (y - boardY) / boardW;
-      el.style.transform = `translate(${x}px, ${y}px)`;
+      const drag = this.drags.get(event.pointerId);
+      if (!drag) return;
+      const { boardW } = this.layout;
+      const dx = (event.clientX - drag.start.x) / boardW;
+      const dy = (event.clientY - drag.start.y) / boardW;
+      drag.group.forEach((member, i) => {
+        member.relX = drag.startRel[i].x + dx;
+        member.relY = drag.startRel[i].y + dy;
+      });
+      this.applyPositions(drag.group);
     });
 
     const end = (event: PointerEvent) => {
-      if (event.pointerId !== piece.dragPointer) return;
-      piece.dragPointer = null;
-      el.classList.remove("is-dragging");
-      this.trySnap(piece);
+      const drag = this.drags.get(event.pointerId);
+      if (!drag) return;
+      this.drags.delete(event.pointerId);
+      drag.group.forEach((member) => member.el.classList.remove("is-dragging"));
+      this.afterDrop(drag.group);
     };
     el.addEventListener("pointerup", end);
     el.addEventListener("pointercancel", end);
@@ -634,24 +659,92 @@ class PuzzleGame {
     return piece.el.getContext("2d")!.isPointInPath(piece.path, x, y);
   }
 
-  private trySnap(piece: Piece) {
-    const target = this.targetRel(piece);
-    const { boardW } = this.layout;
-    const { cw, ch } = this.pieceMetrics();
-    const dist = Math.hypot(piece.relX - target.x, piece.relY - target.y) * boardW;
-    if (dist > Math.min(cw, ch) * SNAP_DISTANCE) return;
+  private moveGroup(group: Piece[], dx: number, dy: number) {
+    for (const piece of group) {
+      piece.relX += dx;
+      piece.relY += dy;
+    }
+  }
 
-    piece.locked = true;
-    piece.relX = target.x;
-    piece.relY = target.y;
-    piece.el.classList.add("is-locked");
-    // eingerastete Teile unter die losen legen
-    piece.el.style.zIndex = "1";
-    this.applyPositions();
+  private snapDistance() {
+    const { cw, ch } = this.pieceMetrics();
+    return (Math.min(cw, ch) * SNAP_DISTANCE) / this.layout.boardW;
+  }
+
+  // Nach dem Loslassen: erst mit passenden Nachbarn verbinden (überall auf
+  // der Fläche), dann prüfen, ob die Gruppe auf dem Brett einrastet.
+  private afterDrop(group: Piece[]) {
+    let connected = false;
+    // mehrmals, weil eine größere Gruppe neue Nachbarn erreichen kann
+    for (let round = 0; round < 4; round++) {
+      const merged = this.connectNeighbours(group);
+      if (!merged) break;
+      group = merged;
+      connected = true;
+    }
+
+    if (this.trySnapToBoard(group)) return;
+
+    this.applyPositions(group);
+    if (connected) {
+      group.forEach((p) => flash(p.el));
+      if (navigator.vibrate) navigator.vibrate(10);
+    }
+  }
+
+  // Sucht ein loses Nachbarteil, das passend neben der Gruppe liegt, schiebt
+  // die Gruppe exakt daran und vereint beide Gruppen.
+  private connectNeighbours(group: Piece[]): Piece[] | null {
+    const { cw, ch } = this.pieceMetrics();
+    const { boardW } = this.layout;
+    const limit = this.snapDistance();
+    const byCell = new Map(this.pieces.map((p) => [`${p.row}:${p.col}`, p]));
+
+    for (const piece of group) {
+      for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const other = byCell.get(`${piece.row + dr}:${piece.col + dc}`);
+        if (!other || other.locked || other.group === group) continue;
+        if (this.isDragged(other.group)) continue;
+        // wo das Nachbarteil relativ zu diesem Teil liegen müsste
+        const wantX = piece.relX + (dc * cw) / boardW;
+        const wantY = piece.relY + (dr * ch) / boardW;
+        const offX = other.relX - wantX;
+        const offY = other.relY - wantY;
+        if (Math.hypot(offX, offY) > limit) continue;
+
+        this.moveGroup(group, offX, offY);
+        const merged = [...other.group, ...group];
+        for (const member of merged) {
+          member.group = merged;
+          member.el.style.zIndex = String(++this.zTop);
+        }
+        return merged;
+      }
+    }
+    return null;
+  }
+
+  private trySnapToBoard(group: Piece[]) {
+    const limit = this.snapDistance();
+    const piece = group[0];
+    const target = this.targetRel(piece);
+    const offX = target.x - piece.relX;
+    const offY = target.y - piece.relY;
+    if (Math.hypot(offX, offY) > limit) return false;
+
+    this.moveGroup(group, offX, offY);
+    for (const member of group) {
+      member.locked = true;
+      member.el.classList.add("is-locked");
+      // eingerastete Teile unter die losen legen
+      member.el.style.zIndex = "1";
+    }
+    this.applyPositions(group);
     this.updateStats();
     if (navigator.vibrate) navigator.vibrate(12);
 
     if (this.pieces.every((p) => p.locked)) this.finish();
+    return true;
   }
 
   private updateStats() {
@@ -708,6 +801,7 @@ class PuzzleGame {
     this.pieces.forEach((p) => p.el.remove());
     this.pieces = [];
     this.pieceByElement.clear();
+    this.drags.clear();
     this.finished = false;
     window.clearInterval(this.timerHandle);
     this.build();
@@ -739,6 +833,14 @@ function drawCover(
   const dw = img.naturalWidth * scale;
   const dh = img.naturalHeight * scale;
   ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+}
+
+// kurzes Aufleuchten, wenn Teile zusammengefügt wurden
+function flash(el: HTMLElement) {
+  el.classList.remove("is-joined");
+  void el.offsetWidth;
+  el.classList.add("is-joined");
+  window.setTimeout(() => el.classList.remove("is-joined"), 400);
 }
 
 function shuffle<T>(items: T[]): T[] {

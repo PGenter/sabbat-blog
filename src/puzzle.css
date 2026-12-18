@@ -156,6 +156,17 @@ html.puzzle-open body {
   filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.32));
 }
 
+.puzzle-piece.is-joined {
+  animation: puzzle-joined 400ms ease-out;
+}
+
+@keyframes puzzle-joined {
+  40% {
+    filter: drop-shadow(0 0 6px var(--gallery-accent))
+      drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+  }
+}
+
 .puzzle-piece.is-locked {
   cursor: default;
   filter: none;
