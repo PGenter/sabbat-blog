@@ -17,7 +17,7 @@ import {
   forgetCommentTranslation,
   requestCommentTranslations,
 } from "./translate";
-import { attachPuzzleLongPress, isPuzzleOpen } from "./puzzle";
+import { attachPuzzleDoubleTap, isPuzzleOpen } from "./puzzle";
 import type { User } from "@supabase/supabase-js";
 import Swiper from "swiper";
 import { Navigation, Pagination, Thumbs, Zoom } from "swiper/modules";
@@ -31,6 +31,8 @@ export let currentGalleryEntryId: string | null = null;
 export let currentGalleryTitle: string | null = null;
 export let currentGalleryDescription: string | null = null;
 let isImageFullscreen = false;
+// Zeitpunkt des letzten Umschaltens per Klick aufs Foto (für das Puzzle)
+let lastFullscreenToggleAt = 0;
 
 let currentGalleryPhotoId: string | null = null;
 let activeCommentElements: CommentActionElements | null = null;
@@ -1740,8 +1742,14 @@ async function renderPhotos(photos: any[], description: string) {
     zoomContainer.appendChild(swiperSlideImg);
     swiperSlide.appendChild(zoomContainer);
     swiperSlide.appendChild(createLikeButton(String(photo.id)));
-    // Easteregg: langes Drücken aufs Foto startet ein Puzzle
-    attachPuzzleLongPress(zoomContainer, () => swiperSlideImg);
+    // Easteregg: Doppelklick/Doppeltippen aufs Foto startet ein Puzzle.
+    // Der erste Klick hat schon die Vollbild-Ansicht umgeschaltet; das wird
+    // zurückgenommen, damit die Galerie nach dem Puzzle aussieht wie vorher.
+    attachPuzzleDoubleTap(zoomContainer, () => swiperSlideImg, () => {
+      if (performance.now() - lastFullscreenToggleAt < 1000) {
+        toggleImageFullscreen();
+      }
+    });
     swiperSlideImg.addEventListener("load", () => {
       if (isImageFullscreen) updateLikeButtonInsets();
     });
@@ -1915,8 +1923,9 @@ function ensureSwiper() {
     const target = event.target as HTMLElement;
     if (target.closest(".image-delete-button, .photo-like-button")) return;
     if (swiper && swiper.zoom.scale > 1) return;
-    // Loslassen nach dem langen Drücken, das das Puzzle geöffnet hat
+    // zweiter Klick des Doppelklicks, der das Puzzle geöffnet hat
     if (isPuzzleOpen()) return;
+    lastFullscreenToggleAt = performance.now();
     toggleImageFullscreen();
   });
 

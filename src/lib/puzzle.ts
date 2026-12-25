@@ -1,9 +1,9 @@
 // Foto-Puzzle (Easteregg)
 //
-// Langes Drücken auf ein Foto in der Galerie startet ein Puzzle: Das Bild
-// wird im Browser per Canvas in Teile mit echter Puzzle-Form (Nasen und
-// Buchten) zerlegt, die per Maus oder Touch (Pointer Events) zurück an ihren
-// Platz gezogen werden. Ein Teil rastet ein, sobald es nah genug an seiner
+// Doppelklick bzw. Doppeltippen auf ein Foto in der Galerie startet ein
+// Puzzle: Das Bild wird im Browser per Canvas in Teile mit echter
+// Puzzle-Form (Nasen und Buchten) zerlegt, die per Maus oder Touch (Pointer
+// Events) zurück an ihren Platz gezogen werden. Ein Teil rastet ein, sobald es nah genug an seiner
 // richtigen Position losgelassen wird. Passende Nachbarteile verbinden sich
 // auch außerhalb des Bretts zu Gruppen, die dann gemeinsam bewegt werden.
 // Es wird nichts gespeichert, die Datenbank ist nicht beteiligt.
@@ -15,11 +15,14 @@ import "../puzzle.css";
 export const PUZZLE_COLS = 8;
 export const PUZZLE_ROWS = 8;
 
-/** So lange muss ein Foto gedrückt werden, bis das Puzzle startet (ms). */
-export const PUZZLE_LONG_PRESS_MS = 650;
+/** Höchstabstand zwischen zwei Klicks/Tippern eines Doppelklicks (ms). */
+export const PUZZLE_DOUBLE_TAP_MS = 350;
 
-// Bewegt sich der Finger weiter als das, ist es kein langes Drücken (Wischen).
-const LONG_PRESS_MOVE_TOLERANCE = 10;
+// Ein Tipper darf so weit wandern und so lange dauern, sonst ist es Wischen
+const TAP_MOVE_TOLERANCE = 10;
+const TAP_MAX_MS = 300;
+// so nah müssen die beiden Tipper beieinander liegen (px)
+const DOUBLE_TAP_DISTANCE = 30;
 // Größe einer Nase relativ zur kürzeren Seite eines Teils
 const TAB_SIZE = 0.24;
 // Rand im Teil-Canvas für überstehende Nasen (relativ zur kürzeren Seite)
@@ -72,73 +75,75 @@ export function isPuzzleOpen() {
 }
 
 /**
- * Hängt den Langes-Drücken-Auslöser an ein Foto. `onStarted` wird gerufen,
- * sobald das Puzzle aufgeht (z. B. um den folgenden Klick zu ignorieren).
+ * Hängt den Doppelklick-/Doppeltipp-Auslöser an ein Foto. `onStarted` wird
+ * gerufen, sobald das Puzzle aufgeht (z. B. um die Wirkung des ersten
+ * Klicks rückgängig zu machen).
+ *
+ * Erkannt wird das selbst über Pointer Events statt über `dblclick`, weil
+ * mobile Browser `dblclick` bei Touch nicht zuverlässig auslösen.
  */
-export function attachPuzzleLongPress(
+export function attachPuzzleDoubleTap(
   target: HTMLElement,
   getImage: () => HTMLImageElement | null,
   onStarted?: () => void,
 ) {
-  let timer = 0;
-  let start: Point | null = null;
-  let pointerId: number | null = null;
+  let down: { x: number; y: number; time: number; id: number } | null = null;
+  let lastTap: { x: number; y: number; time: number } | null = null;
   let activePointers = 0;
-  let lastPointerType = "mouse";
-
-  const cancel = () => {
-    window.clearTimeout(timer);
-    timer = 0;
-    start = null;
-    pointerId = null;
-    target.classList.remove("puzzle-pressing");
-  };
 
   target.addEventListener("pointerdown", (event) => {
     activePointers++;
-    lastPointerType = event.pointerType;
     // Zwei Finger = Zoom-Geste, rechte Maustaste = Kontextmenü
-    if (activePointers > 1 || event.button !== 0 || active) {
-      cancel();
+    if (activePointers > 1 || event.button !== 0) {
+      down = null;
+      lastTap = null;
       return;
     }
-    if ((event.target as HTMLElement).closest("button")) return;
-
-    const img = getImage();
-    if (!img || !img.complete || !img.naturalWidth) return;
-
-    start = { x: event.clientX, y: event.clientY };
-    pointerId = event.pointerId;
-    target.classList.add("puzzle-pressing");
-    timer = window.setTimeout(() => {
-      cancel();
-      onStarted?.();
-      openPuzzle(img);
-    }, PUZZLE_LONG_PRESS_MS);
-  });
-
-  target.addEventListener("pointermove", (event) => {
-    if (!start || event.pointerId !== pointerId) return;
-    const dx = event.clientX - start.x;
-    const dy = event.clientY - start.y;
-    if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_TOLERANCE) cancel();
+    down = {
+      x: event.clientX,
+      y: event.clientY,
+      time: event.timeStamp,
+      id: event.pointerId,
+    };
   });
 
   const release = () => {
     activePointers = Math.max(0, activePointers - 1);
-    cancel();
   };
-  target.addEventListener("pointerup", release);
-  target.addEventListener("pointercancel", release);
-  target.addEventListener("pointerleave", () => {
-    activePointers = 0;
-    cancel();
+  target.addEventListener("pointercancel", () => {
+    release();
+    down = null;
   });
 
-  // Mobil öffnet langes Drücken sonst das Bild-Menü (Speichern/Teilen) bzw.
-  // bricht die Berührung ab, bevor das Puzzle startet
-  target.addEventListener("contextmenu", (event) => {
-    if (lastPointerType !== "mouse") event.preventDefault();
+  target.addEventListener("pointerup", (event) => {
+    release();
+    const start = down;
+    down = null;
+    if (!start || start.id !== event.pointerId || active) return;
+    if ((event.target as HTMLElement).closest("button")) return;
+
+    // nur kurze Tipper ohne Wischen zählen
+    const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+    if (moved > TAP_MOVE_TOLERANCE || event.timeStamp - start.time > TAP_MAX_MS) {
+      lastTap = null;
+      return;
+    }
+
+    const tap = { x: event.clientX, y: event.clientY, time: event.timeStamp };
+    const isDouble =
+      lastTap !== null &&
+      tap.time - lastTap.time <= PUZZLE_DOUBLE_TAP_MS &&
+      Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) <= DOUBLE_TAP_DISTANCE;
+    if (!isDouble) {
+      lastTap = tap;
+      return;
+    }
+    lastTap = null;
+
+    const img = getImage();
+    if (!img || !img.complete || !img.naturalWidth) return;
+    onStarted?.();
+    openPuzzle(img);
   });
 }
 

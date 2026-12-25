@@ -2,19 +2,6 @@
    Foto-Puzzle (Easteregg, siehe src/lib/puzzle.ts)
    ========================================================================== */
 
-/* Langes Drücken: kein iOS-Bildmenü, keine Textauswahl, leichtes Feedback */
-.my-swiper .swiper-slide img {
-  -webkit-touch-callout: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
-.my-swiper .swiper-slide.puzzle-pressing img {
-  transition: transform 650ms ease-in, filter 650ms ease-in;
-  transform: scale(0.97);
-  filter: brightness(0.92);
-}
-
 html.puzzle-open,
 html.puzzle-open body {
   overflow: hidden;
