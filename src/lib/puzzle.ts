@@ -1,11 +1,12 @@
 // Foto-Puzzle (Easteregg)
 //
-// Doppelklick bzw. Doppeltippen auf ein Foto in der Galerie startet ein
-// Puzzle: Das Bild wird im Browser per Canvas in Teile mit echter
+// Dreifachklick bzw. dreifaches Tippen auf ein Foto in der Galerie startet
+// ein Puzzle: Das Bild wird im Browser per Canvas in Teile mit echter
 // Puzzle-Form (Nasen und Buchten) zerlegt, die per Maus oder Touch (Pointer
-// Events) zurück an ihren Platz gezogen werden. Ein Teil rastet ein, sobald es nah genug an seiner
-// richtigen Position losgelassen wird. Passende Nachbarteile verbinden sich
-// auch außerhalb des Bretts zu Gruppen, die dann gemeinsam bewegt werden.
+// Events) zurück an ihren Platz gezogen werden. Ein Teil rastet ein, sobald
+// es nah genug an seiner richtigen Position losgelassen wird. Passende
+// Nachbarteile verbinden sich auch außerhalb des Bretts zu Gruppen, die dann
+// gemeinsam bewegt werden.
 // Es wird nichts gespeichert, die Datenbank ist nicht beteiligt.
 
 import { t } from "./i18n";
@@ -15,14 +16,17 @@ import "../puzzle.css";
 export const PUZZLE_COLS = 8;
 export const PUZZLE_ROWS = 8;
 
-/** Höchstabstand zwischen zwei Klicks/Tippern eines Doppelklicks (ms). */
-export const PUZZLE_DOUBLE_TAP_MS = 350;
+/** So oft muss aufs Foto geklickt/getippt werden (3 = Dreifachklick). */
+export const PUZZLE_TAP_COUNT = 3;
+
+/** Höchstabstand zwischen zwei aufeinanderfolgenden Klicks/Tippern (ms). */
+export const PUZZLE_TAP_INTERVAL_MS = 350;
 
 // Ein Tipper darf so weit wandern und so lange dauern, sonst ist es Wischen
 const TAP_MOVE_TOLERANCE = 10;
 const TAP_MAX_MS = 300;
-// so nah müssen die beiden Tipper beieinander liegen (px)
-const DOUBLE_TAP_DISTANCE = 30;
+// so nah müssen alle Tipper einer Serie am ersten liegen (px)
+const MULTI_TAP_DISTANCE = 30;
 // Größe einer Nase relativ zur kürzeren Seite eines Teils
 const TAB_SIZE = 0.24;
 // Rand im Teil-Canvas für überstehende Nasen (relativ zur kürzeren Seite)
@@ -75,20 +79,21 @@ export function isPuzzleOpen() {
 }
 
 /**
- * Hängt den Doppelklick-/Doppeltipp-Auslöser an ein Foto. `onStarted` wird
- * gerufen, sobald das Puzzle aufgeht (z. B. um die Wirkung des ersten
- * Klicks rückgängig zu machen).
+ * Hängt den Mehrfachklick-/Mehrfachtipp-Auslöser (PUZZLE_TAP_COUNT, z. B.
+ * dreifach) an ein Foto. `onStarted` wird gerufen, sobald das Puzzle aufgeht
+ * (z. B. um die Wirkung der vorherigen Klicks rückgängig zu machen).
  *
- * Erkannt wird das selbst über Pointer Events statt über `dblclick`, weil
- * mobile Browser `dblclick` bei Touch nicht zuverlässig auslösen.
+ * Erkannt wird das selbst über Pointer Events statt über `dblclick` bzw.
+ * `event.detail`, weil mobile Browser das bei Touch nicht zuverlässig liefern.
  */
-export function attachPuzzleDoubleTap(
+export function attachPuzzleTapTrigger(
   target: HTMLElement,
   getImage: () => HTMLImageElement | null,
   onStarted?: () => void,
 ) {
   let down: { x: number; y: number; time: number; id: number } | null = null;
-  let lastTap: { x: number; y: number; time: number } | null = null;
+  // bisherige Tipper der laufenden Serie
+  let taps: { x: number; y: number; time: number }[] = [];
   let activePointers = 0;
 
   target.addEventListener("pointerdown", (event) => {
@@ -96,7 +101,7 @@ export function attachPuzzleDoubleTap(
     // Zwei Finger = Zoom-Geste, rechte Maustaste = Kontextmenü
     if (activePointers > 1 || event.button !== 0) {
       down = null;
-      lastTap = null;
+      taps = [];
       return;
     }
     down = {
@@ -125,20 +130,19 @@ export function attachPuzzleDoubleTap(
     // nur kurze Tipper ohne Wischen zählen
     const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     if (moved > TAP_MOVE_TOLERANCE || event.timeStamp - start.time > TAP_MAX_MS) {
-      lastTap = null;
+      taps = [];
       return;
     }
 
     const tap = { x: event.clientX, y: event.clientY, time: event.timeStamp };
-    const isDouble =
-      lastTap !== null &&
-      tap.time - lastTap.time <= PUZZLE_DOUBLE_TAP_MS &&
-      Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) <= DOUBLE_TAP_DISTANCE;
-    if (!isDouble) {
-      lastTap = tap;
-      return;
-    }
-    lastTap = null;
+    const previous = taps[taps.length - 1];
+    const continuesSeries =
+      previous !== undefined &&
+      tap.time - previous.time <= PUZZLE_TAP_INTERVAL_MS &&
+      Math.hypot(tap.x - taps[0].x, tap.y - taps[0].y) <= MULTI_TAP_DISTANCE;
+    taps = continuesSeries ? [...taps, tap] : [tap];
+    if (taps.length < PUZZLE_TAP_COUNT) return;
+    taps = [];
 
     const img = getImage();
     if (!img || !img.complete || !img.naturalWidth) return;

@@ -17,7 +17,7 @@ import {
   forgetCommentTranslation,
   requestCommentTranslations,
 } from "./translate";
-import { attachPuzzleDoubleTap, isPuzzleOpen } from "./puzzle";
+import { attachPuzzleTapTrigger, isPuzzleOpen } from "./puzzle";
 import type { User } from "@supabase/supabase-js";
 import Swiper from "swiper";
 import { Navigation, Pagination, Thumbs, Zoom } from "swiper/modules";
@@ -31,8 +31,8 @@ export let currentGalleryEntryId: string | null = null;
 export let currentGalleryTitle: string | null = null;
 export let currentGalleryDescription: string | null = null;
 let isImageFullscreen = false;
-// Zeitpunkt des letzten Umschaltens per Klick aufs Foto (für das Puzzle)
-let lastFullscreenToggleAt = 0;
+// Zeitpunkte der letzten Umschaltungen per Klick aufs Foto (für das Puzzle)
+let fullscreenToggleTimes: number[] = [];
 
 let currentGalleryPhotoId: string | null = null;
 let activeCommentElements: CommentActionElements | null = null;
@@ -1742,13 +1742,15 @@ async function renderPhotos(photos: any[], description: string) {
     zoomContainer.appendChild(swiperSlideImg);
     swiperSlide.appendChild(zoomContainer);
     swiperSlide.appendChild(createLikeButton(String(photo.id)));
-    // Easteregg: Doppelklick/Doppeltippen aufs Foto startet ein Puzzle.
-    // Der erste Klick hat schon die Vollbild-Ansicht umgeschaltet; das wird
-    // zurückgenommen, damit die Galerie nach dem Puzzle aussieht wie vorher.
-    attachPuzzleDoubleTap(zoomContainer, () => swiperSlideImg, () => {
-      if (performance.now() - lastFullscreenToggleAt < 1000) {
-        toggleImageFullscreen();
-      }
+    // Easteregg: Dreifachklick/-tippen aufs Foto startet ein Puzzle. Die
+    // vorherigen Klicks haben schon die Vollbild-Ansicht umgeschaltet; bei
+    // ungerader Anzahl wird das zurückgenommen, damit die Galerie nach dem
+    // Puzzle aussieht wie vorher.
+    attachPuzzleTapTrigger(zoomContainer, () => swiperSlideImg, () => {
+      const now = performance.now();
+      const recent = fullscreenToggleTimes.filter((time) => now - time < 2000);
+      fullscreenToggleTimes = [];
+      if (recent.length % 2 === 1) toggleImageFullscreen();
     });
     swiperSlideImg.addEventListener("load", () => {
       if (isImageFullscreen) updateLikeButtonInsets();
@@ -1923,9 +1925,9 @@ function ensureSwiper() {
     const target = event.target as HTMLElement;
     if (target.closest(".image-delete-button, .photo-like-button")) return;
     if (swiper && swiper.zoom.scale > 1) return;
-    // zweiter Klick des Doppelklicks, der das Puzzle geöffnet hat
+    // letzter Klick der Serie, die das Puzzle geöffnet hat
     if (isPuzzleOpen()) return;
-    lastFullscreenToggleAt = performance.now();
+    fullscreenToggleTimes = [...fullscreenToggleTimes.slice(-4), performance.now()];
     toggleImageFullscreen();
   });
 
