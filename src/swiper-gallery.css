@@ -1392,3 +1392,23 @@ to take effect, as the specificity is the same */
   outline-offset: 2px;
   border-radius: 4px;
 }
+
+/* iOS zoomt beim Fokussieren in die Seite, sobald ein Eingabefeld weniger als
+   16px Schriftgröße hat, und zoomt danach nicht wieder zurück. Deshalb auf
+   Touch-Geräten mindestens 16px; mit der Maus bleibt die kleinere Schrift.
+   Muss am Ende stehen, damit es auch die Landscape-Regeln überschreibt. */
+@media (any-pointer: coarse) {
+  .comments-panel .comment-input,
+  .photo-gallery .comment-edit-input,
+  .photo-gallery .item-description-input {
+    font-size: max(16px, 1rem);
+  }
+}
+
+/* Die Eingabebox ist im Querformat niedriger: weniger Innenabstand, damit das
+   Feld mit 16px Schrift nicht nach oben über die Kommentarliste ragt. */
+@media (any-pointer: coarse) and (orientation: landscape) and (max-width: 1024px) {
+  .comments-panel .comment-input {
+    padding: 2px 0;
+  }
+}
